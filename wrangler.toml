@@ -1,0 +1,22 @@
+name = "bb-dealer"
+compatibility_date = "2025-04-01"
+compatibility_flags = ["nodejs_compat"]
+pages_build_output_dir = "public"
+
+[vars]
+# Public defaults; secrets (BESTBUY_API_KEY) live in Pages dashboard or `wrangler pages secret put`.
+APP_NAME = "Tech Deal Finder"
+
+# Browser Rendering binding (requires Workers Paid plan).
+# Used by every endpoint that previously spawned Playwright.
+[[browser]]
+binding = "BROWSER"
+
+# KV used as a TTL cache replacement for lib/cache.js and per-request hot caches.
+# Replace `id` with the namespace you create:
+#   wrangler kv namespace create DEALS_CACHE
+#   wrangler kv namespace create DEALS_CACHE --preview
+[[kv_namespaces]]
+binding = "DEALS_CACHE"
+id = "REPLACE_WITH_KV_ID"
+preview_id = "REPLACE_WITH_KV_PREVIEW_ID"

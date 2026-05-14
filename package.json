@@ -5,11 +5,19 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "postinstall": "npx playwright install chromium"
+    "postinstall": "npx playwright install chromium",
+    "cf:dev": "wrangler pages dev public --compatibility-date=2025-04-01",
+    "cf:deploy": "wrangler pages deploy public",
+    "cf:deploy-cron": "wrangler deploy --config workers/refresh-cron/wrangler.toml",
+    "cf:tail": "wrangler pages deployment tail"
   },
   "dependencies": {
     "dotenv": "^17.2.3",
     "playwright": "^1.40.0"
+  },
+  "devDependencies": {
+    "@cloudflare/puppeteer": "^0.0.14",
+    "wrangler": "^3.90.0"
   },
   "keywords": [
     "bestbuy",

@@ -1,0 +1,15 @@
+name = "bb-dealer-refresh"
+main = "src/index.js"
+compatibility_date = "2025-04-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Re-attach the same KV namespace as the Pages project so the Pages
+# functions read what this Worker writes.
+[[kv_namespaces]]
+binding = "DEALS_CACHE"
+id = "REPLACE_WITH_KV_ID"
+preview_id = "REPLACE_WITH_KV_PREVIEW_ID"
+
+# Refresh every 6 hours. Adjust if you want fresher data.
+[triggers]
+crons = ["0 */6 * * *"]

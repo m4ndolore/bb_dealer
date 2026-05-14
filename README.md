@@ -50,6 +50,12 @@ Find open-box M4/M5 MacBook deals at Best Buy with real-time inventory and store
 - `server.js` - Main Node.js server with embedded HTML/CSS/JS frontend
 - `fetch-stores.js` - Playwright script to get open-box store locations
 - `package.json` - Dependencies
+- `public/`, `functions/`, `wrangler.toml` - Cloudflare Pages deployment (see `DEPLOY.md`)
+- `workers/refresh-cron/` - Companion Cron Worker that refreshes the products cache every 6h
+
+## Cloud deployment
+
+For Cloudflare Pages deployment, see [`DEPLOY.md`](./DEPLOY.md). Requires Workers Paid ($5/mo) for Browser Rendering.
 
 ## How It Works
 
