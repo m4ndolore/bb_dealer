@@ -1,0 +1,7 @@
+name = "bestbuy-store-availability"
+main = "src/index.js"
+compatibility_flags = ["nodejs_compat"]
+compatibility_date = "2026-05-30"
+
+[browser]
+binding = "BROWSER"
