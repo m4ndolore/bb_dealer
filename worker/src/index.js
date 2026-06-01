@@ -1,5 +1,3 @@
-import { launch } from '@cloudflare/playwright';
-
 // Strategic US zipcodes for nationwide search
 const NATIONWIDE_ZIPS = [
   '10001', // NYC
@@ -13,40 +11,52 @@ const NATIONWIDE_ZIPS = [
   '96813', // Honolulu
 ];
 
-async function fetchStoresForZip(page, sku, zipCode, condition) {
-  return page.evaluate(
-    async ({ sku, zipCode, condition }) => {
-      const payload = {
-        locationId: '',
-        zipCode,
-        showOnShelf: true,
-        lookupInStoreQuantity: false,
-        consolidated: false,
-        items: [{ sku, condition, quantity: 1 }],
-        onlyBestBuyLocations: true,
-        pickupTypes: ['UPS_ACCESS_POINT', 'FEDEX_HAL'],
-        showInStore: false,
-        showOnlyOnShelf: false,
-        xboxAllAccess: false,
-      };
+const STORE_AVAIL_URL =
+  'https://www.bestbuy.com/productfulfillment/c/api/2.0/storeAvailability';
 
-      const response = await fetch(
-        '/productfulfillment/c/api/2.0/storeAvailability',
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify(payload),
-        }
-      );
+const CONDITION_MAP = {
+  '0': 'fair',
+  '1': 'satisfactory',
+  '2': 'good',
+  '3': 'excellent',
+};
 
-      if (!response.ok) return { error: `API returned ${response.status}` };
-      return response.json();
+function buildPayload(sku, zipCode, condition) {
+  return {
+    locationId: '',
+    zipCode,
+    showOnShelf: true,
+    lookupInStoreQuantity: false,
+    consolidated: false,
+    items: [{ sku, condition, quantity: 1 }],
+    onlyBestBuyLocations: true,
+    pickupTypes: ['UPS_ACCESS_POINT', 'FEDEX_HAL'],
+    showInStore: false,
+    showOnlyOnShelf: false,
+    xboxAllAccess: false,
+  };
+}
+
+async function fetchStoresForZip(sku, zipCode, condition) {
+  const payload = buildPayload(sku, zipCode, condition);
+
+  const response = await fetch(STORE_AVAIL_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'User-Agent':
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      Origin: 'https://www.bestbuy.com',
+      Referer: 'https://www.bestbuy.com/',
     },
-    { sku, zipCode, condition }
-  );
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    return { error: `API returned ${response.status}`, status: response.status };
+  }
+  return response.json();
 }
 
 function extractAvailableStores(result) {
@@ -82,15 +92,8 @@ function extractAvailableStores(result) {
   return stores;
 }
 
-const CONDITION_MAP = {
-  '0': 'fair',
-  '1': 'satisfactory',
-  '2': 'good',
-  '3': 'excellent',
-};
-
 export default {
-  async fetch(request, env) {
+  async fetch(request) {
     const url = new URL(request.url);
 
     if (url.pathname === '/health') {
@@ -113,28 +116,12 @@ export default {
       );
     }
 
-    let browser;
     try {
-      browser = await launch(env.BROWSER);
-      const page = await browser.newPage();
-
-      // Navigate to Best Buy to establish session cookies
-      const openBoxUrl = `https://www.bestbuy.com/site/${sku}.p?skuId=${sku}#tab=buyingOptions`;
-      await page.goto(openBoxUrl, {
-        waitUntil: 'domcontentloaded',
-        timeout: 30000,
-      });
-
-      // Small wait for cookies/session to settle
-      await page.waitForTimeout(2000);
-
-      // Check user's local zip first
-      const localResult = await fetchStoresForZip(
-        page, sku, zipCode, condition
-      );
-
       let allStores = [];
       const seenStoreIds = new Set();
+
+      // Check user's local zip first
+      const localResult = await fetchStoresForZip(sku, zipCode, condition);
 
       if (!localResult.error) {
         const localStores = extractAvailableStores(localResult);
@@ -147,34 +134,32 @@ export default {
       const localStoreCount = allStores.length;
 
       // Nationwide sweep
-      for (const nwZip of NATIONWIDE_ZIPS) {
-        if (nwZip === zipCode) continue;
-
-        try {
-          const result = await fetchStoresForZip(
-            page, sku, nwZip, condition
-          );
-
-          if (!result.error) {
-            const stores = extractAvailableStores(result);
-            for (const store of stores) {
-              if (!seenStoreIds.has(store.id)) {
-                seenStoreIds.add(store.id);
-                store.distance = null;
-                store.searchedFrom = nwZip;
-                allStores.push(store);
-              }
+      const nationwidePromises = NATIONWIDE_ZIPS
+        .filter((nwZip) => nwZip !== zipCode)
+        .map(async (nwZip) => {
+          try {
+            const result = await fetchStoresForZip(sku, nwZip, condition);
+            if (!result.error) {
+              return { nwZip, stores: extractAvailableStores(result) };
             }
+          } catch {
+            // skip
           }
-        } catch {
-          // continue on individual zip failures
+          return { nwZip, stores: [] };
+        });
+
+      const nationwideResults = await Promise.all(nationwidePromises);
+
+      for (const { nwZip, stores } of nationwideResults) {
+        for (const store of stores) {
+          if (!seenStoreIds.has(store.id)) {
+            seenStoreIds.add(store.id);
+            store.distance = null;
+            store.searchedFrom = nwZip;
+            allStores.push(store);
+          }
         }
-
-        // Brief delay between requests
-        await page.waitForTimeout(300);
       }
-
-      await page.close();
 
       return Response.json({
         sku,
@@ -196,14 +181,6 @@ export default {
         },
         { status: 500 }
       );
-    } finally {
-      if (browser) {
-        try {
-          await browser.close();
-        } catch {
-          // ignore close errors
-        }
-      }
     }
   },
 };
