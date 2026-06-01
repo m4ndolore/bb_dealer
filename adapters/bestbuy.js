@@ -438,6 +438,7 @@ async function fetchDeals(apiKey, options = {}) {
     const clearanceProducts = await fetchClearanceProducts(apiKey, categoryId, categoryKey);
 
     for (const product of clearanceProducts) {
+      if (!product.onlineAvailability && !product.inStoreAvailability) continue;
       allDeals.push(normalizeClearanceProduct(product));
     }
 
@@ -461,6 +462,7 @@ async function fetchDeals(apiKey, options = {}) {
         // Only include if it has a meaningful discount
         const savings = product.percentSavings || 0;
         if (savings >= 5) {
+          if (!product.onlineAvailability && !product.inStoreAvailability) continue;
           allDeals.push(normalizeClearanceProduct(product));
         }
       }
