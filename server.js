@@ -860,63 +860,50 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   
-  // Open-box store availability endpoint (uses Playwright to scrape BB)
+  // Open-box store availability endpoint (calls CF Worker)
   if (url.pathname.startsWith('/api/openbox-stores/')) {
     res.setHeader('Content-Type', 'application/json');
-    
+
     const sku = url.pathname.split('/api/openbox-stores/')[1];
     const zipCode = url.searchParams.get('zipCode');
     const condition = url.searchParams.get('condition') || '0';
-    
+
     if (!sku || !zipCode) {
       res.end(JSON.stringify({ error: 'SKU and zipCode required' }));
       return;
     }
-    
-    console.log(`Fetching open-box stores for SKU ${sku}, condition ${condition}, zip ${zipCode}...`);
-    
-    // Spawn the playwright script
-    const { spawn } = require('child_process');
-    const scriptPath = require('path').join(__dirname, 'fetch-stores.js');
-    
-    const child = spawn('node', [scriptPath, sku, zipCode, condition], {
-      timeout: 60000
-    });
-    
-    let stdout = '';
-    let stderr = '';
-    
-    child.stdout.on('data', (data) => {
-      stdout += data.toString();
-    });
-    
-    child.stderr.on('data', (data) => {
-      stderr += data.toString();
-      console.log(`  Playwright: ${data.toString().trim()}`);
-    });
-    
-    child.on('close', (code) => {
-      if (code !== 0) {
-        console.log(`  Playwright exited with code ${code}`);
-        res.end(JSON.stringify({ error: stderr || 'Failed to fetch stores', stores: [] }));
-        return;
-      }
-      
-      try {
-        const result = JSON.parse(stdout);
-        console.log(`  Found ${result.stores?.length || 0} stores`);
-        res.end(JSON.stringify(result));
-      } catch (e) {
-        console.log(`  Parse error: ${e.message}`);
-        res.end(JSON.stringify({ error: 'Failed to parse response', stores: [] }));
-      }
-    });
-    
-    child.on('error', (err) => {
-      console.log(`  Spawn error: ${err.message}`);
-      res.end(JSON.stringify({ error: err.message, stores: [] }));
-    });
-    
+
+    const workerUrl = process.env.STORE_WORKER_URL;
+    if (!workerUrl) {
+      res.end(JSON.stringify({ error: 'STORE_WORKER_URL not configured', stores: [] }));
+      return;
+    }
+
+    console.log(`Fetching open-box stores for SKU ${sku}, condition ${condition}, zip ${zipCode} via CF Worker...`);
+
+    try {
+      const params = new URLSearchParams({ sku, zipCode, condition });
+      const workerRes = await new Promise((resolve, reject) => {
+        const proto = workerUrl.startsWith('https') ? https : http;
+        proto.get(`${workerUrl}/api/store-availability?${params}`, { timeout: 90000 }, (r) => {
+          let data = '';
+          r.on('data', chunk => data += chunk);
+          r.on('end', () => {
+            try {
+              resolve(JSON.parse(data));
+            } catch (e) {
+              reject(new Error('Failed to parse Worker response'));
+            }
+          });
+        }).on('error', reject);
+      });
+
+      console.log(`  Found ${workerRes.stores?.length || 0} stores via Worker`);
+      res.end(JSON.stringify(workerRes));
+    } catch (e) {
+      console.log(`  Worker error: ${e.message}`);
+      res.end(JSON.stringify({ error: e.message, stores: [] }));
+    }
     return;
   }
 
