@@ -208,34 +208,71 @@ async function handleStoreAvailability(url, env) {
 }
 
 // ---------------------------------------------------------------------------
+// CORS helpers
+// ---------------------------------------------------------------------------
+
+const CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type',
+};
+
+function withCors(response) {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(CORS_HEADERS)) {
+    headers.set(k, v);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Worker entry point
 // ---------------------------------------------------------------------------
 
 export default {
   async fetch(request, env) {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { headers: CORS_HEADERS });
+    }
+
     const url = new URL(request.url);
+    let response;
 
     if (url.pathname === '/health') {
-      return Response.json({ ok: true, ts: Date.now() });
+      response = Response.json({ ok: true, ts: Date.now() });
+    } else if (url.pathname === '/api/products') {
+      response = await handleProducts(url, env);
+    } else if (url.pathname.startsWith('/api/openbox-stores/')) {
+      response = await handleStoreAvailability(url, env);
+    } else if (url.pathname.startsWith('/api/stores/')) {
+      response = await handleStores(url, env);
+    } else if (url.pathname === '/api/store-availability') {
+      response = await handleStoreAvailability(url, env);
+    } else {
+      response = new Response('Not found', { status: 404 });
     }
 
-    if (url.pathname === '/api/products') {
-      return handleProducts(url, env);
-    }
+    return withCors(response);
+  },
 
-    if (url.pathname.startsWith('/api/openbox-stores/')) {
-      return handleStoreAvailability(url, env);
+  // Cron trigger — warm the product cache every hour
+  async scheduled(event, env, ctx) {
+    console.log('Cron: warming product cache...');
+    try {
+      const { fetchDeals } = await import('./bestbuy.js');
+      const apiKey = env.BESTBUY_API_KEY;
+      if (!apiKey) {
+        console.log('Cron: no API key, skipping');
+        return;
+      }
+      const deals = await fetchDeals(apiKey, env);
+      console.log(`Cron: cached ${deals.length} deals`);
+    } catch (e) {
+      console.log(`Cron: error - ${e.message}`);
     }
-
-    if (url.pathname.startsWith('/api/stores/')) {
-      return handleStores(url, env);
-    }
-
-    // Backward compat with the old query-param-based path
-    if (url.pathname === '/api/store-availability') {
-      return handleStoreAvailability(url, env);
-    }
-
-    return new Response('Not found', { status: 404 });
   },
 };
