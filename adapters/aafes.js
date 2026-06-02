@@ -40,13 +40,26 @@ async function fetchWithPlaywright() {
 
   const page = await context.newPage();
 
-  // Collect all items from intercepted Monetate responses
+  // Collect product data from current Frontastic responses and legacy Monetate responses.
   let allItems = [];
+  let allRecords = [];
 
-  // Intercept Monetate API responses
+  // Intercept product responses. The Exchange site currently uses Monetate for
+  // IDs/impressions, then hydrates product details from Frontastic.
   page.on('response', async (response) => {
     const url = response.url();
-    if (url.includes('engine.monetate.net') && url.includes('/decide/')) {
+    if (url.includes('/frontastic/action/product/searchProductsWithFacilityPricing')) {
+      try {
+        const json = await response.json();
+        const records = json?.records ?? [];
+        if (records.length > 0) {
+          console.log(`  Intercepted ${records.length} records from Frontastic`);
+          allRecords.push(...records);
+        }
+      } catch (e) {
+        // Ignore parse errors
+      }
+    } else if (url.includes('engine.monetate.net') && url.includes('/decide/')) {
       try {
         const json = await response.json();
         const responses = json?.data?.responses ?? [];
@@ -88,7 +101,10 @@ async function fetchWithPlaywright() {
       }
     }
 
-    return allItems;
+    return [
+      ...allItems.map(item => ({ type: 'monetate', item })),
+      ...allRecords.flatMap(record => expandFrontasticRecord(record))
+    ];
 
   } finally {
     await browser.close();
@@ -101,7 +117,72 @@ function parseNumber(value) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-function normalizeItem(item) {
+function buildUrl(pathOrUrl) {
+  if (!pathOrUrl) return '';
+  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
+  return `${config.baseUrl}${pathOrUrl.startsWith('/') ? '' : '/'}${pathOrUrl}`;
+}
+
+function firstNumber(...values) {
+  for (const value of values) {
+    const parsed = parseNumber(value);
+    if (parsed !== null) return parsed;
+  }
+  return null;
+}
+
+function expandFrontasticRecord(record) {
+  const variants = Array.isArray(record.variants) && record.variants.length > 0
+    ? record.variants
+    : [null];
+
+  return variants.map(variant => ({
+    type: 'frontastic',
+    item: {
+      record,
+      variant
+    }
+  }));
+}
+
+function normalizeFrontasticItem({ record, variant }) {
+  const titleParts = [record.displayName, variant?.displayName]
+    .map(value => (value || '').trim())
+    .filter(Boolean);
+  const title = titleParts.length > 0 ? titleParts.join(' - ') : 'Untitled';
+  const brand = Array.isArray(record.brands) ? record.brands.join(', ') : (record.brands ?? '');
+
+  const listPrice = firstNumber(variant?.listPrice, variant?.msrp);
+  const salePrice = firstNumber(variant?.activePrice, variant?.salePrice, variant?.listPrice);
+  const originalPrice = listPrice ?? salePrice ?? 0;
+  const currentPrice = salePrice ?? listPrice ?? 0;
+
+  const productId = record.productId ?? record.repositoryId ?? record.recordId;
+  const skuId = variant?.skuId ?? productId;
+  const image = variant?.mediumImage && !variant.mediumImage.includes('undefined')
+    ? variant.mediumImage
+    : (record.mediumImage && !record.mediumImage.includes('undefined') ? record.mediumImage : '');
+  const productUrl = buildUrl(variant?.pdpURL ?? record.relativeUrl);
+
+  return createDeal({
+    id: `aafes-${productId}-${skuId}`,
+    source: SOURCE,
+    category: detectCategory(`${title} ${(record.parentCategories || []).join(' ')}`),
+    name: title,
+    brand,
+    originalPrice,
+    currentPrice,
+    condition: 'new',
+    availability: record.stockStatus === false || record.displaySoldOut || variant?.stockStatus === false
+      ? 'sold-out'
+      : 'online',
+    url: productUrl,
+    image,
+    sku: skuId
+  });
+}
+
+function normalizeMonetateItem(item) {
   const title = item.title ?? 'Untitled';
   const brand = item.brand ?? '';
 
@@ -110,8 +191,7 @@ function normalizeItem(item) {
   const originalPrice = price ?? 0;
   const currentPrice = salePrice ?? price ?? 0;
 
-  const itemLink = item.link ? `${item.link}` : null;
-  const fullUrl = config.baseUrl && itemLink ? `${config.baseUrl}${itemLink}` : itemLink;
+  const fullUrl = buildUrl(item.link);
 
   const id = item.id ?? item.itemGroupId ?? item.recSetId ?? `unknown-${Date.now()}-${Math.random()}`;
 
@@ -128,6 +208,25 @@ function normalizeItem(item) {
     url: fullUrl || '',
     image: item.imageLink || ''
   });
+}
+
+function normalizeItem(sourceItem) {
+  if (sourceItem.type === 'frontastic') {
+    return normalizeFrontasticItem(sourceItem.item);
+  }
+  return normalizeMonetateItem(sourceItem.item ?? sourceItem);
+}
+
+function getSourceItemId(sourceItem) {
+  if (sourceItem.type === 'frontastic') {
+    const { record, variant } = sourceItem.item;
+    const productId = record.productId ?? record.repositoryId ?? record.recordId;
+    const skuId = variant?.skuId ?? productId;
+    return `${productId}-${skuId}`;
+  }
+
+  const item = sourceItem.item ?? sourceItem;
+  return item.id ?? item.itemGroupId ?? item.recSetId;
 }
 
 async function fetchDeals(apiKey, options = {}) {
@@ -152,7 +251,7 @@ async function fetchDeals(apiKey, options = {}) {
   // Dedupe by ID
   const seen = new Set();
   const uniqueItems = items.filter(item => {
-    const id = item.id ?? item.itemGroupId ?? item.recSetId;
+    const id = getSourceItemId(item);
     if (!id || seen.has(id)) return false;
     seen.add(id);
     return true;
@@ -165,7 +264,16 @@ async function fetchDeals(apiKey, options = {}) {
   console.log(`Total AAFES deals: ${deals.length}`);
 
   // Cache results
-  cache.write(SOURCE, deals);
+  if (deals.length > 0) {
+    cache.write(SOURCE, deals);
+  } else {
+    const cached = cache.read(SOURCE);
+    if (cached?.deals?.length) {
+      console.log(`  Keeping existing AAFES cache with ${cached.deals.length} deals`);
+      return cached.deals;
+    }
+    console.log('  Skipping AAFES cache write because scrape returned no deals');
+  }
 
   return deals;
 }

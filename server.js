@@ -165,6 +165,10 @@ const HTML = `<!DOCTYPE html>
 
   <script>
     let products = [];
+    let sourceStatus = {};
+    let sourceErrors = [];
+    let lastLoadedAt = null;
+    let loadingProducts = false;
     let sortField = 'discount';
     let sortDir = 'desc';
     let processorFilter = 'all';
@@ -186,6 +190,7 @@ const HTML = `<!DOCTYPE html>
     const CATEGORIES = {
       laptops: { name: 'Laptops' },
       desktops: { name: 'Desktops' },
+      monitors: { name: 'Monitors' },
       tablets: { name: 'Tablets' },
       storage: { name: 'Storage' },
       memory: { name: 'Memory' }
@@ -198,14 +203,23 @@ const HTML = `<!DOCTYPE html>
       microcenter: { name: 'Micro Center', color: 'purple' }
     };
 
-    async function loadProducts() {
+    async function loadProducts(forceRefresh = false) {
       try {
-        const res = await fetch('/api/products');
+        loadingProducts = true;
+        if (forceRefresh) sourceErrors = [];
+        render();
+
+        const res = await fetch(forceRefresh ? '/api/products?forceRefresh=true' : '/api/products');
         const data = await res.json();
         if (data.error) throw new Error(data.error);
         products = data.products;
+        sourceStatus = data.sources || {};
+        sourceErrors = data.errors || [];
+        lastLoadedAt = data.generatedAt || Date.now();
+        loadingProducts = false;
         render();
       } catch (e) {
+        loadingProducts = false;
         document.getElementById('app').innerHTML = \`
           <div class="bg-red-900/50 border border-red-700 rounded-xl p-6 text-center">
             <p class="text-red-200 text-lg">\${e.message}</p>
@@ -439,7 +453,7 @@ const HTML = `<!DOCTYPE html>
         <div class="flex flex-col md:flex-row md:items-center justify-between mb-6 gap-4">
           <div>
             <h1 class="text-2xl md:text-3xl font-bold text-blue-400">Tech Deal Finder</h1>
-            <p class="text-gray-400 text-sm mt-1">Open-box deals from multiple sources • \${new Date().toLocaleString()}</p>
+            <p class="text-gray-400 text-sm mt-1">Open-box deals from multiple sources • \${lastLoadedAt ? 'Loaded ' + new Date(lastLoadedAt).toLocaleString() : 'Loading...'}</p>
           </div>
           <div class="flex gap-2 items-center">
             <div class="flex items-center gap-2 bg-gray-800 rounded-lg px-3 py-2">
@@ -453,11 +467,20 @@ const HTML = `<!DOCTYPE html>
                      onchange="savePostalCode(this.value)"
                      onkeypress="if(event.key==='Enter')this.blur()">
             </div>
-            <button onclick="location.reload()" class="px-4 py-2 bg-blue-600 hover:bg-blue-500 rounded-lg font-medium transition">
-              🔄 Refresh
+            <button onclick="loadProducts(true)" class="px-4 py-2 bg-blue-600 hover:bg-blue-500 rounded-lg font-medium transition disabled:opacity-60" \${loadingProducts ? 'disabled' : ''}>
+              \${loadingProducts ? 'Refreshing...' : '🔄 Refresh'}
             </button>
           </div>
         </div>
+
+        \${sourceErrors.length > 0 ? \`
+          <div class="bg-red-900/40 border border-red-700 rounded-xl p-4 mb-6">
+            <div class="font-semibold text-red-200 mb-2">Some sources failed to refresh</div>
+            <div class="space-y-1 text-sm text-red-100">
+              \${sourceErrors.map(e => \`<div><span class="font-medium">\${SOURCES[e.source]?.name || e.source}:</span> \${e.error}</div>\`).join('')}
+            </div>
+          </div>
+        \` : ''}
 
         <div class="flex gap-1 mb-6 bg-gray-800 rounded-xl p-1">
           <button onclick="saveTab('all')" class="px-4 py-2 rounded-lg font-medium transition \${activeTab === 'all' ? 'bg-gray-600 text-white' : 'text-gray-400 hover:text-white'}">
@@ -1100,6 +1123,7 @@ const server = http.createServer(async (req, res) => {
     // Check for API key in query param (for initial setup)
     const keyParam = url.searchParams.get('key');
     if (keyParam) API_KEY = keyParam;
+    const forceRefresh = url.searchParams.get('forceRefresh') === 'true';
 
     if (!API_KEY) {
       res.end(JSON.stringify({ error: 'No API key configured. Set BESTBUY_API_KEY environment variable.' }));
@@ -1109,6 +1133,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const results = await fetchAllDeals({
         sources: ['bestbuy', 'aafes', 'microcenter'],
+        forceRefresh,
         apiKeys: { bestbuy: API_KEY }
       });
 
@@ -1120,7 +1145,8 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({
         products: results.deals,
         sources: results.sources,
-        errors: results.errors
+        errors: results.errors,
+        generatedAt: results.generatedAt
       }));
     } catch (e) {
       res.end(JSON.stringify({ error: e.message }));

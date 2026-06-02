@@ -11,11 +11,19 @@ const SOURCE = 'bestbuy';
 
 // Best Buy category IDs for Open Box API
 const CATEGORY_IDS = {
-  laptops: 'pcmcat247400050001',      // Laptops
+  laptops: 'pcmcat138500050001',      // All Laptops
   tablets: 'pcmcat209000050006',       // iPads & Tablets
   storage: 'pcmcat212600050008',       // Hard Drives & Storage
   desktops: 'abcat0501000',            // Desktop Computers
+  monitors: 'abcat0509000',            // Monitors
 };
+
+const OPEN_BOX_SEARCH_TERMS = [
+  'Dell laptop',
+  'Dell desktop'
+];
+const OPEN_BOX_SEARCH_MAX_PAGES = 2;
+const OPEN_BOX_SEARCH_MAX_SKUS_PER_TERM = 60;
 
 function fetch(url) {
   return new Promise((resolve, reject) => {
@@ -143,6 +151,124 @@ async function fetchDealsBySearch(apiKey, searchTerm, dealType) {
   }
 
   return allProducts;
+}
+
+async function fetchProductsBySearch(apiKey, searchTerm) {
+  const showFields = [
+    'sku',
+    'name',
+    'regularPrice',
+    'salePrice',
+    'onlineAvailability',
+    'inStoreAvailability',
+    'manufacturer',
+    'image',
+    'categoryPath',
+    'shortDescription'
+  ].join(',');
+  const baseUrl = `https://api.bestbuy.com/v1/products(search=${encodeURIComponent(searchTerm)})?apiKey=${apiKey}&format=json&pageSize=100&show=${showFields}`;
+
+  let allProducts = [];
+  let page = 1;
+  let hasMore = true;
+  let retryCount = 0;
+  const MAX_RETRIES = 3;
+  const MAX_PAGES = OPEN_BOX_SEARCH_MAX_PAGES;
+
+  console.log(`  Searching products for "${searchTerm}"...`);
+
+  while (hasMore && page <= MAX_PAGES) {
+    try {
+      const url = `${baseUrl}&page=${page}`;
+      const data = await fetch(url);
+      retryCount = 0;
+
+      if (data.products && data.products.length > 0) {
+        const totalPages = Math.min(data.totalPages || 1, MAX_PAGES);
+        console.log(`    Page ${page}/${totalPages}: ${data.products.length} products`);
+        allProducts = allProducts.concat(data.products);
+
+        if (page >= totalPages) {
+          hasMore = false;
+        } else {
+          page++;
+          await delay(500);
+        }
+      } else {
+        hasMore = false;
+      }
+    } catch (e) {
+      console.log(`    Product search page ${page} failed: ${e.message}`);
+      if ((e.message.includes('403') || e.message.includes('429')) && retryCount < MAX_RETRIES) {
+        retryCount++;
+        await delay(3000);
+        continue;
+      }
+      hasMore = false;
+    }
+  }
+
+  return allProducts;
+}
+
+async function fetchOpenBoxOffersForSku(apiKey, sku) {
+  const url = `https://api.bestbuy.com/beta/products/${encodeURIComponent(String(sku))}/openBox?apiKey=${apiKey}`;
+
+  try {
+    const data = await fetch(url);
+    const results = data.results || [];
+    return results.flatMap(result => result.offers || []);
+  } catch (e) {
+    if (!e.message.includes('403') && !e.message.includes('404')) {
+      console.log(`    Open Box lookup failed for SKU ${sku}: ${e.message}`);
+    }
+    return [];
+  }
+}
+
+function isRelevantComputerProduct(product) {
+  const text = [
+    product.name,
+    product.shortDescription,
+    ...(product.categoryPath || []).map(category => category.name)
+  ].filter(Boolean).join(' ');
+
+  return Boolean(detectCategory(text));
+}
+
+async function fetchOpenBoxDealsBySearch(apiKey, searchTerms, existingDealIds) {
+  const deals = [];
+  const checkedSkus = new Set();
+
+  console.log('Fetching supplemental Open Box items by product search...');
+
+  for (const term of searchTerms) {
+    const products = await fetchProductsBySearch(apiKey, term);
+    let checkedForTerm = 0;
+
+    for (const product of products) {
+      const sku = String(product.sku || '');
+      if (!sku || checkedSkus.has(sku) || !isRelevantComputerProduct(product)) continue;
+      checkedSkus.add(sku);
+      checkedForTerm++;
+
+      const offers = await fetchOpenBoxOffersForSku(apiKey, sku);
+      for (const offer of offers) {
+        const deal = normalizeOffer(product, offer);
+        if (existingDealIds.has(deal.id)) continue;
+        existingDealIds.add(deal.id);
+        deals.push(deal);
+      }
+
+      await delay(150);
+      if (checkedForTerm >= OPEN_BOX_SEARCH_MAX_SKUS_PER_TERM) break;
+    }
+
+    console.log(`    "${term}" checked ${checkedForTerm} SKUs, added ${deals.length} supplemental Open Box deals so far`);
+    await delay(1000);
+  }
+
+  return deals;
 }
 
 async function fetchClearanceProducts(apiKey, categoryId, categoryName) {
@@ -339,8 +465,8 @@ function normalizeOffer(product, offer = null) {
   const modelType = parseModelType(title);
 
   // Pricing
-  const originalPrice = offer?.prices?.regular || product.prices?.regular || 0;
-  const currentPrice = offer?.prices?.current || product.prices?.current || 0;
+  const originalPrice = offer?.prices?.regular || product.prices?.regular || product.regularPrice || 0;
+  const currentPrice = offer?.prices?.current || product.prices?.current || product.salePrice || product.regularPrice || 0;
 
   // Condition
   let condition = 'open-box';
@@ -358,9 +484,14 @@ function normalizeOffer(product, offer = null) {
   else if (inStore && !online) availability = 'in-store';
 
   const productUrl = `https://www.bestbuy.com/site/${product.sku}.p?skuId=${product.sku}#tab=buyingOptions`;
+  const offerId = offer?.listingId || [
+    offer?.condition,
+    offer?.prices?.current,
+    offer?.prices?.regular
+  ].filter(value => value !== undefined && value !== null && value !== '').join('-') || 'base';
 
   return createDeal({
-    id: `bestbuy-${product.sku}-${offer?.listingId || 'base'}`,
+    id: `bestbuy-${product.sku}-${offerId}`,
     source: SOURCE,
     category: detectCategory(text),
     name: title || `SKU ${product.sku}`,
@@ -370,7 +501,7 @@ function normalizeOffer(product, offer = null) {
     condition,
     availability,
     url: productUrl,
-    image: product.images?.standard || '',
+    image: product.images?.standard || product.image || '',
     sku: product.sku,
     listingId: offer?.listingId,
     processor,
@@ -429,6 +560,10 @@ async function fetchDeals(apiKey, options = {}) {
     await delay(2000);
   }
 
+  const seenDealIds = new Set(allDeals.map(deal => deal.id));
+  const supplementalOpenBoxDeals = await fetchOpenBoxDealsBySearch(apiKey, OPEN_BOX_SEARCH_TERMS, seenDealIds);
+  allDeals.push(...supplementalOpenBoxDeals);
+
   // Fetch Clearance items (category-based - mostly Apple)
   console.log('Fetching Clearance items...');
   for (const categoryKey of categories) {
@@ -475,10 +610,22 @@ async function fetchDeals(apiKey, options = {}) {
 
   console.log(`Total Best Buy deals: ${allDeals.length} (Open Box + Clearance + Search)`);
 
+  allDeals = dedupeDeals(allDeals);
+  console.log(`Unique Best Buy deals: ${allDeals.length}`);
+
   // Cache results
   cache.write(SOURCE, allDeals);
 
   return allDeals;
+}
+
+function dedupeDeals(deals) {
+  const seen = new Set();
+  return deals.filter(deal => {
+    if (seen.has(deal.id)) return false;
+    seen.add(deal.id);
+    return true;
+  });
 }
 
 module.exports = {
