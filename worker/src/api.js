@@ -2,35 +2,65 @@
  * API handler implementations for the unified Worker
  */
 
-import { fetchDeals } from './bestbuy.js';
+import { fetchDeals as fetchBestBuyDeals } from './bestbuy.js';
+import { fetchDeals as fetchMicrocenterDeals } from './microcenter.js';
+import { fetchDeals as fetchAafesDeals } from './aafes.js';
 
 // Metro zip codes for nationwide store searches
 const METRO_ZIPS = ['10001', '90001', '60601', '77001', '98101', '33101', '80201', '30301', '96813'];
 
+// Source adapters: name → fetch function
+const SOURCES = {
+  bestbuy: (env) => fetchBestBuyDeals(env.BESTBUY_API_KEY, env),
+  microcenter: (env) => fetchMicrocenterDeals(env),
+  aafes: (env) => fetchAafesDeals(env),
+};
+
 /**
  * GET /api/products
- * Fetch all deals from Best Buy (cached via KV).
+ * Fetch deals from all sources (Best Buy, Micro Center, AAFES).
+ * Each source is fetched independently — one failure doesn't block the others.
  */
 export async function handleProducts(url, env) {
-  const apiKey = env.BESTBUY_API_KEY;
-  if (!apiKey) {
-    return Response.json({ error: 'No API key configured' });
+  const requestedSources = url.searchParams.get('sources')?.split(',') || Object.keys(SOURCES);
+
+  const results = await Promise.allSettled(
+    requestedSources
+      .filter(name => SOURCES[name])
+      .map(async (name) => {
+        const start = Date.now();
+        try {
+          const deals = await SOURCES[name](env);
+          return { name, deals, duration: Date.now() - start, success: true };
+        } catch (e) {
+          return { name, deals: [], duration: Date.now() - start, success: false, error: e.message };
+        }
+      })
+  );
+
+  let allDeals = [];
+  const sources = {};
+  const errors = [];
+
+  for (const result of results) {
+    const r = result.value; // allSettled always resolves
+    sources[r.name] = { count: r.deals.length, duration: r.duration, success: r.success };
+    if (r.success) {
+      allDeals.push(...r.deals);
+    } else {
+      sources[r.name].error = r.error;
+      errors.push({ source: r.name, error: r.error });
+    }
   }
 
-  try {
-    const deals = await fetchDeals(apiKey, env);
-    return Response.json({
-      products: deals,
-      sources: { bestbuy: { count: deals.length, success: true } },
-      errors: [],
-    });
-  } catch (e) {
-    return Response.json({
-      products: [],
-      sources: { bestbuy: { count: 0, error: e.message, success: false } },
-      errors: [{ source: 'bestbuy', error: e.message }],
-    });
-  }
+  // Sort all deals by discount descending
+  allDeals.sort((a, b) => (b.discount || 0) - (a.discount || 0));
+
+  return Response.json({
+    products: allDeals,
+    sources,
+    errors,
+  });
 }
 
 /**

@@ -259,20 +259,32 @@ export default {
     return withCors(response);
   },
 
-  // Cron trigger — warm the product cache every hour
+  // Cron trigger — warm all product caches every hour
   async scheduled(event, env, ctx) {
-    console.log('Cron: warming product cache...');
-    try {
-      const { fetchDeals } = await import('./bestbuy.js');
-      const apiKey = env.BESTBUY_API_KEY;
-      if (!apiKey) {
-        console.log('Cron: no API key, skipping');
-        return;
+    console.log('Cron: warming product caches...');
+
+    const jobs = [
+      { name: 'bestbuy', fn: async () => {
+        const { fetchDeals } = await import('./bestbuy.js');
+        return fetchDeals(env.BESTBUY_API_KEY, env);
+      }},
+      { name: 'microcenter', fn: async () => {
+        const { fetchDeals } = await import('./microcenter.js');
+        return fetchDeals(env);
+      }},
+      { name: 'aafes', fn: async () => {
+        const { fetchDeals } = await import('./aafes.js');
+        return fetchDeals(env);
+      }},
+    ];
+
+    for (const job of jobs) {
+      try {
+        const deals = await job.fn();
+        console.log(`Cron: ${job.name} cached ${deals.length} deals`);
+      } catch (e) {
+        console.log(`Cron: ${job.name} error - ${e.message}`);
       }
-      const deals = await fetchDeals(apiKey, env);
-      console.log(`Cron: cached ${deals.length} deals`);
-    } catch (e) {
-      console.log(`Cron: error - ${e.message}`);
     }
   },
 };
