@@ -10,6 +10,9 @@ CACHE_TTL_SECONDS = "3600"
 binding = "DEAL_CACHE"
 id = "337df654671b4347aa4ba4b78904bf0b"
 
+[browser]
+binding = "BROWSER"
+
 # Warm the product cache every hour
 [triggers]
 crons = ["0 * * * *"]
