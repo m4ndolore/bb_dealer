@@ -1,0 +1,14 @@
+{
+  "name": "bestbuy-openbox-relay",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Residential-IP relay for Best Buy open-box store availability, reached by the CF Worker over a Cloudflare Tunnel",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "postinstall": "npx playwright install firefox"
+  },
+  "dependencies": {
+    "playwright": "^1.40.0"
+  }
+}

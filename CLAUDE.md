@@ -6,6 +6,26 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Best Buy M4/M5 MacBook Finder - A Node.js web application that searches Best Buy's Open Box API for discounted M4/M5 MacBooks and shows real-time store availability using Playwright for web scraping.
 
+## Deployment topology (CF Pages + Worker + homelab relay)
+
+The production app runs on Cloudflare, NOT the local `server.js`:
+
+- `public/` → CF Pages (static SPA)
+- `functions/api/[[path]].js` → CF Pages Function, proxies `/api/*` to the Worker
+- `worker/` → unified API Worker (products, store availability, cron cache warming)
+- `relay/` → small HTTP server that MUST run on a residential IP (homelab)
+
+**Critical constraint:** Best Buy's consumer site `www.bestbuy.com` (including the
+open-box `storeAvailability` API) **blocks Cloudflare IPs** — raw fetch returns
+HTTP 520 and CF Browser Rendering connections are dropped. The official
+`api.bestbuy.com` (key-based) is NOT blocked and works from the Worker.
+
+Therefore open-box store availability (`/api/openbox-stores/:sku`) is forwarded by
+the Worker to the homelab `relay/` over a Cloudflare Tunnel; the relay does the
+Playwright lookup from a residential IP. See `relay/README.md` for setup. The
+Worker needs secrets `RELAY_URL`, `RELAY_SECRET` (and optionally
+`CF_ACCESS_CLIENT_ID`/`CF_ACCESS_CLIENT_SECRET`), plus `BESTBUY_API_KEY`.
+
 ## Commands
 
 ```bash
