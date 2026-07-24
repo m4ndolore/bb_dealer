@@ -224,6 +224,11 @@ async function lookupOpenBoxStores({ sku, zipCode, condition }) {
     } catch (e) {
       lastError = e;
       console.error(`  ${engineName}: ${e.message.split('\n')[0]}`);
+      // Evict the cached browser: a hung or dead launch promise would
+      // otherwise be reused (and hang) on every subsequent request.
+      const stale = browserPromises[engineName];
+      delete browserPromises[engineName];
+      if (stale) stale.then((b) => b.close()).catch(() => {});
       if (!isEdgeBlock(e)) break;
     }
   }
@@ -231,27 +236,30 @@ async function lookupOpenBoxStores({ sku, zipCode, condition }) {
 }
 
 async function lookupWithEngine(engineName, { sku, zipCode, condition, conditionName }) {
-  const browser = await getBrowser(engineName);
-  const context = await newContext(browser, ENGINES[engineName].userAgent);
-  const page = await context.newPage();
-
   // Watchdog: no single attempt may outlive 100s (the Worker aborts its relay
-  // call at 120s). Closing the context in `finally` force-rejects any
-  // still-pending Playwright call, so a tarpitted page can't leak contexts or
-  // wedge the relay.
+  // call at 120s). It must cover browser launch too — a wedged launch would
+  // otherwise hang the request with no timeout at all. Closing the context in
+  // `finally` force-rejects any still-pending Playwright call, so a tarpitted
+  // page can't leak contexts or wedge the relay.
   let watchdog;
   const timedOut = new Promise((_, reject) => {
     watchdog = setTimeout(() => reject(new Error('lookup exceeded 100s watchdog')), 100000);
   });
 
+  let context = null;
   try {
     return await Promise.race([
-      doLookup(page, { sku, zipCode, condition, conditionName }),
+      (async () => {
+        const browser = await getBrowser(engineName);
+        context = await newContext(browser, ENGINES[engineName].userAgent);
+        const page = await context.newPage();
+        return doLookup(page, { sku, zipCode, condition, conditionName });
+      })(),
       timedOut,
     ]);
   } finally {
     clearTimeout(watchdog);
-    await context.close().catch(() => {});
+    if (context) await context.close().catch(() => {});
   }
 }
 
