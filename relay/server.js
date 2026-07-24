@@ -24,9 +24,9 @@
 const http = require('http');
 // Best Buy's edge (Akamai) resets whichever browser fingerprint it currently
 // dislikes — some days Firefox (NS_ERROR_NET_INTERRUPT), some days Chromium
-// (ERR_HTTP2_PROTOCOL_ERROR). Try one engine, fall back to the other.
-// Override the order with ENGINE=firefox or ENGINE=chromium.
-const { chromium, firefox } = require('playwright');
+// (ERR_HTTP2_PROTOCOL_ERROR). Try each engine in turn until one gets through.
+// Promote a specific engine with ENGINE=firefox|chromium|webkit.
+const { chromium, firefox, webkit } = require('playwright');
 
 const RELAY_SECRET = process.env.RELAY_SECRET;
 const PORT = parseInt(process.env.PORT || '8787', 10);
@@ -44,9 +44,22 @@ const CONDITION_MAP = {
   '3': 'excellent',
 };
 
+// Kept in sync with ../fetch-stores.js — gaps mean missed stock.
 const NATIONWIDE_ZIPS = [
-  '10001', '90001', '60601', '77001', '98101',
-  '33101', '80201', '30301', '96813',
+  '10001',  // NYC
+  '30301',  // Atlanta
+  '33101',  // Miami
+  '60601',  // Chicago
+  '75201',  // Dallas
+  '77001',  // Houston
+  '64106',  // Kansas City
+  '55401',  // Minneapolis
+  '80201',  // Denver
+  '85001',  // Phoenix
+  '90001',  // Los Angeles
+  '94102',  // San Francisco
+  '98101',  // Seattle
+  '96813',  // Honolulu
 ];
 
 // ---------------------------------------------------------------------------
@@ -64,11 +77,25 @@ const ENGINES = {
     userAgent:
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
   },
+  webkit: {
+    launcher: webkit,
+    userAgent:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15',
+  },
 };
 
+// Lead with the engine that last got through: attempts that follow blocked
+// ones in the same burst can get poisoned (empty/SOLD_OUT) responses.
+let lastGoodEngine = null;
+
 function engineOrder() {
-  const first = process.env.ENGINE === 'chromium' ? 'chromium' : 'firefox';
-  return [first, first === 'firefox' ? 'chromium' : 'firefox'];
+  const all = ['firefox', 'chromium', 'webkit'];
+  const first = all.includes(process.env.ENGINE)
+    ? process.env.ENGINE
+    : all.includes(lastGoodEngine)
+      ? lastGoodEngine
+      : 'firefox';
+  return [first, ...all.filter((e) => e !== first)];
 }
 
 // Connection resets / stalls from the bot wall — worth retrying on the other
@@ -116,12 +143,14 @@ async function fetchStoresForZip(page, sku, zipCode, condition) {
         locationId: '',
         zipCode,
         showOnShelf: true,
-        lookupInStoreQuantity: false,
+        lookupInStoreQuantity: true,
         consolidated: false,
         items: [{ sku, condition, quantity: 1 }],
         onlyBestBuyLocations: true,
         pickupTypes: ['UPS_ACCESS_POINT', 'FEDEX_HAL'],
-        showInStore: false,
+        // showInStore + lookupInStoreQuantity must be true or the API omits
+        // pickup availability for store-only (CHECK_STORES) open-box units.
+        showInStore: true,
         showOnlyOnShelf: false,
         xboxAllAccess: false,
       };
@@ -189,7 +218,9 @@ async function lookupOpenBoxStores({ sku, zipCode, condition }) {
   let lastError;
   for (const engineName of engineOrder()) {
     try {
-      return await lookupWithEngine(engineName, { sku, zipCode, condition, conditionName });
+      const result = await lookupWithEngine(engineName, { sku, zipCode, condition, conditionName });
+      lastGoodEngine = engineName;
+      return result;
     } catch (e) {
       lastError = e;
       console.error(`  ${engineName}: ${e.message.split('\n')[0]}`);

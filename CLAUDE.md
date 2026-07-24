@@ -109,8 +109,8 @@ HEADLESS=false node fetch-stores.js 6551410 96817 2
 - Condition codes: 0=fair, 1=satisfactory, 2=good, 3=excellent
 - Playwright uses anti-detection (custom UA, webdriver property override)
 - Engine fallback: BB's edge (Akamai) alternates which browser fingerprint it
-  resets. `fetch-stores.js` and `relay/server.js` try Firefox first, then
-  Chromium (override order with `ENGINE=chromium`). The in-page
+  resets. `fetch-stores.js` and `relay/server.js` try Firefox, then Chromium,
+  then WebKit (promote one with `ENGINE=<name>`). The in-page
   storeAvailability fetch carries a 30s `AbortSignal.timeout` — without it a
   tarpitted request hangs the process forever.
 - Frontend uses Tailwind CSS via CDN, vanilla JS for reactivity
