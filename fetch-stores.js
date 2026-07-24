@@ -14,7 +14,33 @@
  * Outputs JSON to stdout: { sku, zipCode, condition, conditionName, productPath, stores: [...] }
  */
 
-const { firefox } = require('playwright');
+// Best Buy's edge (Akamai) resets whichever browser fingerprint it currently
+// dislikes — some days Firefox (NS_ERROR_NET_INTERRUPT), some days Chromium
+// (ERR_HTTP2_PROTOCOL_ERROR). Try one engine, fall back to the other.
+// Override the order with ENGINE=firefox or ENGINE=chromium.
+const { chromium, firefox } = require('playwright');
+
+const ENGINES = {
+  firefox: {
+    launcher: firefox,
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:121.0) Gecko/20100101 Firefox/121.0'
+  },
+  chromium: {
+    launcher: chromium,
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+  }
+};
+
+function engineOrder() {
+  const first = process.env.ENGINE === 'chromium' ? 'chromium' : 'firefox';
+  return [first, first === 'firefox' ? 'chromium' : 'firefox'];
+}
+
+// Connection resets / stalls from the bot wall — worth retrying on the other
+// engine. Anything else (bad SKU, parse errors) is not.
+function isEdgeBlock(err) {
+  return /ERR_HTTP2_PROTOCOL_ERROR|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_EMPTY_RESPONSE|NS_ERROR_NET_INTERRUPT|NS_ERROR_NET_RESET|Timeout \d+ms exceeded|API returned (403|5\d\d)|timed out|aborted/i.test(err.message);
+}
 
 const sku = process.argv[2];
 const zipCode = process.argv[3];
@@ -54,13 +80,16 @@ async function fetchStoresForZip(page, sku, zip, condition) {
     };
 
     try {
+      // Akamai tarpits suspected bots (accepts the request, never responds);
+      // without a timeout this fetch — and the whole process — hangs forever.
       const response = await fetch('/productfulfillment/c/api/2.0/storeAvailability', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'Accept': 'application/json'
         },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(30000)
       });
 
       if (!response.ok) {
@@ -112,19 +141,16 @@ function extractAvailableStores(result) {
   return availableStores;
 }
 
-async function fetchStores() {
+async function runLookup(engineName, isHeadless) {
   const conditionName = conditionMap[condition] || 'fair';
-  const isHeadless = process.env.HEADLESS !== 'false';
+  const { launcher, userAgent } = ENGINES[engineName];
 
-  console.error(`SKU: ${sku}, Zip: ${zipCode}, Condition: ${conditionName}`);
-  console.error(`Headless: ${isHeadless}`);
-
-  const browser = await firefox.launch({
+  const browser = await launcher.launch({
     headless: isHeadless
   });
 
   const context = await browser.newContext({
-    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:121.0) Gecko/20100101 Firefox/121.0',
+    userAgent,
     viewport: { width: 1280, height: 900 },
     locale: 'en-US'
   });
@@ -139,29 +165,32 @@ async function fetchStores() {
   try {
     let resolvedPath = productPath;
 
-    // Step 1: Resolve product path if not provided
+    // Step 1: Resolve product path from the product page itself.
+    // (api.bestbuy.com/click redirects get reset by BB's edge; the /site/{sku}.p
+    // page loads fine and redirects to the canonical URL.)
     if (!resolvedPath) {
-      console.error('Step 1: Resolving product path via API redirect...');
-      const apiClickUrl = `https://api.bestbuy.com/click/-/${sku}/pdp`;
-
-      await page.goto(apiClickUrl, { waitUntil: 'commit', timeout: 45000 });
-      const currentUrl = page.url();
-      console.error(`  Redirected to: ${currentUrl}`);
-
-      const match = currentUrl.match(/\/product\/([^?]+)/);
-      if (!match) {
-        throw new Error('Could not extract product path from redirect URL');
+      console.error('Step 1: Resolving product path via /site/{sku}.p ...');
+      await page.goto(`https://www.bestbuy.com/site/${sku}.p?skuId=${sku}`, {
+        waitUntil: 'domcontentloaded',
+        timeout: 60000
+      });
+      const match = page.url().match(/\/product\/([^?]+?)\/sku\//) || page.url().match(/\/product\/([^?]+)/);
+      if (match) {
+        resolvedPath = match[1];
+        console.error(`  Product path: ${resolvedPath}`);
+      } else {
+        console.error(`  No /product/ path in ${page.url()} — using this page as session`);
       }
-      resolvedPath = match[1];
-      console.error(`  Product path: ${resolvedPath}`);
     }
 
-    // Step 2: Load open-box page to establish session
-    const openBoxUrl = `https://www.bestbuy.com/product/${resolvedPath}/sku/${sku}/openbox?condition=${conditionName}`;
-    console.error(`Step 2: Loading open-box page for session...`);
-    console.error(`  URL: ${openBoxUrl}`);
-
-    await page.goto(openBoxUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    // Step 2: Load open-box page if we have a path; otherwise the product page
+    // we're already on is a sufficient first-party session for the API call.
+    if (resolvedPath) {
+      const openBoxUrl = `https://www.bestbuy.com/product/${resolvedPath}/sku/${sku}/openbox?condition=${conditionName}`;
+      console.error(`Step 2: Loading open-box page for session...`);
+      console.error(`  URL: ${openBoxUrl}`);
+      await page.goto(openBoxUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    }
     await page.waitForTimeout(3000);
 
     // Step 3: Call storeAvailability API for user's zipcode first
@@ -170,17 +199,8 @@ async function fetchStores() {
     const result = await fetchStoresForZip(page, sku, zipCode, condition);
 
     if (result.error) {
-      console.error(`  API Error: ${result.error}`);
-      console.log(JSON.stringify({
-        sku,
-        zipCode,
-        condition,
-        conditionName,
-        productPath: resolvedPath,
-        stores: [],
-        error: result.error
-      }));
-      return;
+      // Throw so an edge block (403 / timeout) can trigger the engine fallback.
+      throw new Error(`storeAvailability: ${result.error}`);
     }
 
     let allStores = extractAvailableStores(result);
@@ -227,8 +247,7 @@ async function fetchStores() {
 
     console.error(`  Total: ${allStores.length} stores nationwide (${localStoreCount} local, ${allStores.length - localStoreCount} other regions)`);
 
-    // Output results
-    console.log(JSON.stringify({
+    return {
       sku,
       zipCode,
       condition,
@@ -237,21 +256,42 @@ async function fetchStores() {
       buttonState: result.buttonState?.[0]?.buttonState,
       localStoreCount,
       stores: allStores
-    }));
-
-  } catch (e) {
-    console.error(`Error: ${e.message}`);
-    console.log(JSON.stringify({
-      sku,
-      zipCode,
-      condition,
-      conditionName: conditionMap[condition] || 'fair',
-      stores: [],
-      error: e.message
-    }));
+    };
   } finally {
     await browser.close();
   }
+}
+
+async function fetchStores() {
+  const conditionName = conditionMap[condition] || 'fair';
+  const isHeadless = process.env.HEADLESS !== 'false';
+
+  console.error(`SKU: ${sku}, Zip: ${zipCode}, Condition: ${conditionName}`);
+  console.error(`Headless: ${isHeadless}`);
+
+  let lastError;
+  for (const engineName of engineOrder()) {
+    console.error(`Engine: ${engineName}`);
+    try {
+      const result = await runLookup(engineName, isHeadless);
+      console.log(JSON.stringify(result));
+      return;
+    } catch (e) {
+      lastError = e;
+      console.error(`Error (${engineName}): ${e.message}`);
+      if (!isEdgeBlock(e)) break;
+      console.error('  Edge block — retrying with the other engine...');
+    }
+  }
+
+  console.log(JSON.stringify({
+    sku,
+    zipCode,
+    condition,
+    conditionName,
+    stores: [],
+    error: lastError.message
+  }));
 }
 
 if (!sku || !zipCode) {
