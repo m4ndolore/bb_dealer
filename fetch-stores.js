@@ -16,9 +16,9 @@
 
 // Best Buy's edge (Akamai) resets whichever browser fingerprint it currently
 // dislikes — some days Firefox (NS_ERROR_NET_INTERRUPT), some days Chromium
-// (ERR_HTTP2_PROTOCOL_ERROR). Try one engine, fall back to the other.
-// Override the order with ENGINE=firefox or ENGINE=chromium.
-const { chromium, firefox } = require('playwright');
+// (ERR_HTTP2_PROTOCOL_ERROR). Try each engine in turn until one gets through.
+// Promote a specific engine with ENGINE=firefox|chromium|webkit.
+const { chromium, firefox, webkit } = require('playwright');
 
 const ENGINES = {
   firefox: {
@@ -28,12 +28,17 @@ const ENGINES = {
   chromium: {
     launcher: chromium,
     userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+  },
+  webkit: {
+    launcher: webkit,
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15'
   }
 };
 
 function engineOrder() {
-  const first = process.env.ENGINE === 'chromium' ? 'chromium' : 'firefox';
-  return [first, first === 'firefox' ? 'chromium' : 'firefox'];
+  const all = ['firefox', 'chromium', 'webkit'];
+  const first = all.includes(process.env.ENGINE) ? process.env.ENGINE : 'firefox';
+  return [first, ...all.filter((e) => e !== first)];
 }
 
 // Connection resets / stalls from the bot wall — worth retrying on the other
@@ -54,13 +59,24 @@ const conditionMap = {
   '3': 'excellent'
 };
 
-// Strategic US zipcodes for nationwide search (major metros, ~250mi radius coverage)
+// Strategic US zipcodes for nationwide search (~250mi radius each). Kept in
+// sync with relay/server.js — gaps here mean missed stock (a Topeka unit was
+// once invisible because no zip covered Kansas).
 const NATIONWIDE_ZIPCODES = [
-  '10001',  // NYC (Northeast)
-  '90001',  // Los Angeles (Southwest)
-  '60601',  // Chicago (Midwest)
-  '77001',  // Houston (South/Texas)
-  '98101',  // Seattle (Northwest)
+  '10001',  // NYC
+  '30301',  // Atlanta
+  '33101',  // Miami
+  '60601',  // Chicago
+  '75201',  // Dallas
+  '77001',  // Houston
+  '64106',  // Kansas City
+  '55401',  // Minneapolis
+  '80201',  // Denver
+  '85001',  // Phoenix
+  '90001',  // Los Angeles
+  '94102',  // San Francisco
+  '98101',  // Seattle
+  '96813',  // Honolulu
 ];
 
 async function fetchStoresForZip(page, sku, zip, condition) {
@@ -69,12 +85,14 @@ async function fetchStoresForZip(page, sku, zip, condition) {
       locationId: '',
       zipCode: zipCode,
       showOnShelf: true,
-      lookupInStoreQuantity: false,
+      lookupInStoreQuantity: true,
       consolidated: false,
       items: [{ sku: sku, condition: condition, quantity: 1 }],
       onlyBestBuyLocations: true,
       pickupTypes: ['UPS_ACCESS_POINT', 'FEDEX_HAL'],
-      showInStore: false,
+      // showInStore + lookupInStoreQuantity must be true or the API omits
+      // pickup availability for store-only (CHECK_STORES) open-box units.
+      showInStore: true,
       showOnlyOnShelf: false,
       xboxAllAccess: false
     };

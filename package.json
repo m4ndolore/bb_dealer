@@ -5,7 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "postinstall": "npx playwright install chromium firefox"
+    "postinstall": "npx playwright install chromium firefox webkit"
   },
   "dependencies": {
     "dotenv": "^17.2.3",
