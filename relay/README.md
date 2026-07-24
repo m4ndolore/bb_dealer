@@ -23,7 +23,7 @@ Browser → CF Pages → CF Worker → [CF Tunnel] → relay (homelab, residenti
 
 ```bash
 cd relay
-npm install              # installs Playwright + Firefox
+npm install              # installs Playwright + Firefox & Chromium (engine fallback)
 RELAY_SECRET=$(openssl rand -hex 24)   # save this; the Worker needs it too
 echo "RELAY_SECRET=$RELAY_SECRET"
 RELAY_SECRET=$RELAY_SECRET PORT=8787 npm start

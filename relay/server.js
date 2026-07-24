@@ -22,7 +22,11 @@
  */
 
 const http = require('http');
-const { firefox } = require('playwright');
+// Best Buy's edge (Akamai) resets whichever browser fingerprint it currently
+// dislikes — some days Firefox (NS_ERROR_NET_INTERRUPT), some days Chromium
+// (ERR_HTTP2_PROTOCOL_ERROR). Try one engine, fall back to the other.
+// Override the order with ENGINE=firefox or ENGINE=chromium.
+const { chromium, firefox } = require('playwright');
 
 const RELAY_SECRET = process.env.RELAY_SECRET;
 const PORT = parseInt(process.env.PORT || '8787', 10);
@@ -46,27 +50,52 @@ const NATIONWIDE_ZIPS = [
 ];
 
 // ---------------------------------------------------------------------------
-// Browser lifecycle — one warm browser reused across requests
+// Browser lifecycle — one warm browser per engine, reused across requests
 // ---------------------------------------------------------------------------
 
-let browserPromise = null;
+const ENGINES = {
+  firefox: {
+    launcher: firefox,
+    userAgent:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:121.0) Gecko/20100101 Firefox/121.0',
+  },
+  chromium: {
+    launcher: chromium,
+    userAgent:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+  },
+};
 
-async function getBrowser() {
-  if (!browserPromise) {
-    browserPromise = firefox.launch({ headless: HEADLESS });
+function engineOrder() {
+  const first = process.env.ENGINE === 'chromium' ? 'chromium' : 'firefox';
+  return [first, first === 'firefox' ? 'chromium' : 'firefox'];
+}
+
+// Connection resets / stalls from the bot wall — worth retrying on the other
+// engine. Anything else (bad SKU, parse errors) is not.
+function isEdgeBlock(err) {
+  return /ERR_HTTP2_PROTOCOL_ERROR|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_EMPTY_RESPONSE|NS_ERROR_NET_INTERRUPT|NS_ERROR_NET_RESET|Timeout \d+ms exceeded|API returned (403|5\d\d)|timed out|aborted|watchdog/i.test(
+    err.message
+  );
+}
+
+const browserPromises = {};
+
+async function getBrowser(engineName) {
+  if (!browserPromises[engineName]) {
+    browserPromises[engineName] = ENGINES[engineName].launcher.launch({ headless: HEADLESS });
   }
-  let browser = await browserPromise;
+  let browser = await browserPromises[engineName];
   if (!browser.isConnected()) {
-    browserPromise = firefox.launch({ headless: HEADLESS });
-    browser = await browserPromise;
+    browserPromises[engineName] = ENGINES[engineName].launcher.launch({ headless: HEADLESS });
+    browser = await browserPromises[engineName];
   }
   return browser;
 }
 
-async function newContext(browser) {
+async function newContext(browser, userAgent) {
   const context = await browser.newContext({
-    userAgent:
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:121.0) Gecko/20100101 Firefox/121.0',
+    userAgent,
     viewport: { width: 1280, height: 900 },
     locale: 'en-US',
   });
@@ -97,6 +126,8 @@ async function fetchStoresForZip(page, sku, zipCode, condition) {
         xboxAllAccess: false,
       };
       try {
+        // Akamai tarpits suspected bots (accepts the request, never responds);
+        // without a timeout this fetch hangs the whole lookup forever.
         const response = await fetch(
           '/productfulfillment/c/api/2.0/storeAvailability',
           {
@@ -106,6 +137,7 @@ async function fetchStoresForZip(page, sku, zipCode, condition) {
               Accept: 'application/json',
             },
             body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(30000),
           }
         );
         if (!response.ok) return { error: `API returned ${response.status}` };
@@ -153,71 +185,109 @@ function extractAvailableStores(result) {
 
 async function lookupOpenBoxStores({ sku, zipCode, condition }) {
   const conditionName = CONDITION_MAP[condition] || 'fair';
-  const browser = await getBrowser();
-  const context = await newContext(browser);
+
+  let lastError;
+  for (const engineName of engineOrder()) {
+    try {
+      return await lookupWithEngine(engineName, { sku, zipCode, condition, conditionName });
+    } catch (e) {
+      lastError = e;
+      console.error(`  ${engineName}: ${e.message.split('\n')[0]}`);
+      if (!isEdgeBlock(e)) break;
+    }
+  }
+  throw lastError;
+}
+
+async function lookupWithEngine(engineName, { sku, zipCode, condition, conditionName }) {
+  const browser = await getBrowser(engineName);
+  const context = await newContext(browser, ENGINES[engineName].userAgent);
   const page = await context.newPage();
 
-  try {
-    // Step 1: resolve product path via BB click redirect (residential IP → works)
-    let resolvedPath;
-    await page.goto(`https://api.bestbuy.com/click/-/${sku}/pdp`, {
-      waitUntil: 'commit',
-      timeout: 45000,
-    });
-    const match = page.url().match(/\/product\/([^?]+)/);
-    if (!match) throw new Error('Could not resolve product path from redirect');
-    resolvedPath = match[1];
+  // Watchdog: no single attempt may outlive 100s (the Worker aborts its relay
+  // call at 120s). Closing the context in `finally` force-rejects any
+  // still-pending Playwright call, so a tarpitted page can't leak contexts or
+  // wedge the relay.
+  let watchdog;
+  const timedOut = new Promise((_, reject) => {
+    watchdog = setTimeout(() => reject(new Error('lookup exceeded 100s watchdog')), 100000);
+  });
 
-    // Step 2: load open-box page to establish a cookied session
+  try {
+    return await Promise.race([
+      doLookup(page, { sku, zipCode, condition, conditionName }),
+      timedOut,
+    ]);
+  } finally {
+    clearTimeout(watchdog);
+    await context.close().catch(() => {});
+  }
+}
+
+async function doLookup(page, { sku, zipCode, condition, conditionName }) {
+  // Step 1: resolve product path from the product page itself.
+  // (api.bestbuy.com/click redirects get reset by BB's edge; the /site/{sku}.p
+  // page loads fine and redirects to the canonical URL.)
+  let resolvedPath;
+  await page.goto(`https://www.bestbuy.com/site/${sku}.p?skuId=${sku}`, {
+    waitUntil: 'domcontentloaded',
+    timeout: 60000,
+  });
+  const match =
+    page.url().match(/\/product\/([^?]+?)\/sku\//) ||
+    page.url().match(/\/product\/([^?]+)/);
+  if (match) resolvedPath = match[1];
+
+  // Step 2: load open-box page if we have a path; otherwise the product page
+  // we're already on is a sufficient first-party session for the API call.
+  if (resolvedPath) {
     const openBoxUrl = `https://www.bestbuy.com/product/${resolvedPath}/sku/${sku}/openbox?condition=${conditionName}`;
     await page.goto(openBoxUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    await page.waitForTimeout(3000);
+  }
+  await page.waitForTimeout(3000);
 
-    // Step 3: user's zip first
-    const allStores = [];
-    const seenStoreIds = new Set();
+  // Step 3: user's zip first
+  const allStores = [];
+  const seenStoreIds = new Set();
 
-    const localResult = await fetchStoresForZip(page, sku, zipCode, condition);
-    if (localResult.error) throw new Error(`storeAvailability: ${localResult.error}`);
-    for (const store of extractAvailableStores(localResult)) {
-      seenStoreIds.add(store.id);
-      allStores.push(store);
-    }
-    const localStoreCount = allStores.length;
+  const localResult = await fetchStoresForZip(page, sku, zipCode, condition);
+  if (localResult.error) throw new Error(`storeAvailability: ${localResult.error}`);
+  for (const store of extractAvailableStores(localResult)) {
+    seenStoreIds.add(store.id);
+    allStores.push(store);
+  }
+  const localStoreCount = allStores.length;
 
-    // Step 4: nationwide sweep
-    for (const nwZip of NATIONWIDE_ZIPS) {
-      if (nwZip === zipCode) continue;
-      try {
-        const result = await fetchStoresForZip(page, sku, nwZip, condition);
-        if (!result.error) {
-          for (const store of extractAvailableStores(result)) {
-            if (!seenStoreIds.has(store.id)) {
-              seenStoreIds.add(store.id);
-              store.distance = null;
-              store.searchedFrom = nwZip;
-              allStores.push(store);
-            }
+  // Step 4: nationwide sweep
+  for (const nwZip of NATIONWIDE_ZIPS) {
+    if (nwZip === zipCode) continue;
+    try {
+      const result = await fetchStoresForZip(page, sku, nwZip, condition);
+      if (!result.error) {
+        for (const store of extractAvailableStores(result)) {
+          if (!seenStoreIds.has(store.id)) {
+            seenStoreIds.add(store.id);
+            store.distance = null;
+            store.searchedFrom = nwZip;
+            allStores.push(store);
           }
         }
-      } catch {
-        // skip this zip
       }
-      await page.waitForTimeout(500);
+    } catch {
+      // skip this zip
     }
-
-    return {
-      sku,
-      zipCode,
-      condition,
-      conditionName,
-      productPath: resolvedPath,
-      localStoreCount,
-      stores: allStores,
-    };
-  } finally {
-    await context.close();
+    await page.waitForTimeout(500);
   }
+
+  return {
+    sku,
+    zipCode,
+    condition,
+    conditionName,
+    productPath: resolvedPath,
+    localStoreCount,
+    stores: allStores,
+  };
 }
 
 // ---------------------------------------------------------------------------
