@@ -64,14 +64,14 @@ export default {
     return withCors(response);
   },
 
-  // Cron trigger — warm all product caches every hour
+  // Cron trigger — refresh product caches every 12 hours
   async scheduled(event, env, ctx) {
     console.log('Cron: warming product caches...');
 
     const jobs = [
       { name: 'bestbuy', fn: async () => {
-        const { fetchDeals } = await import('./bestbuy.js');
-        return fetchDeals(env.BESTBUY_API_KEY, env);
+        const { fetchDealsResult } = await import('./bestbuy.js');
+        return fetchDealsResult(env.BESTBUY_API_KEY, env, { forceRefresh: true });
       }},
       { name: 'microcenter', fn: async () => {
         const { fetchDeals } = await import('./microcenter.js');
@@ -85,8 +85,12 @@ export default {
 
     for (const job of jobs) {
       try {
-        const deals = await job.fn();
+        const result = await job.fn();
+        const deals = Array.isArray(result) ? result : result.deals;
         console.log(`Cron: ${job.name} cached ${deals.length} deals`);
+        if (result.upstreamError) {
+          console.error(`Cron: ${job.name} served stale cache - ${result.upstreamError}`);
+        }
       } catch (e) {
         console.log(`Cron: ${job.name} error - ${e.message}`);
       }

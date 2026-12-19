@@ -20,27 +20,58 @@ const CATEGORY_IDS = {
 const OPEN_BOX_SEARCH_TERMS = [
   'Dell laptop',
   'Dell desktop',
-  'HP laptop',
-  'HP desktop',
-  'Lenovo laptop',
-  'Lenovo desktop',
-  'ASUS laptop',
-  'Acer laptop',
-  'Microsoft Surface',
-  'Samsung Galaxy Book',
-  'MSI laptop',
-  'Razer laptop',
 ];
+
+const MAX_CATEGORY_PAGES = 10;
+const OPEN_BOX_SEARCH_MAX_PAGES = 2;
+const OPEN_BOX_SEARCH_MAX_SKUS_PER_TERM = 60;
+const OPEN_BOX_BATCH_SIZE = 100;
+const DEFAULT_CACHE_TTL_SECONDS = 12 * 60 * 60;
+const DEFAULT_CACHE_RETENTION_SECONDS = 48 * 60 * 60;
+const MAX_CACHE_AGE_SECONDS = 72 * 60 * 60;
 
 // ---------------------------------------------------------------------------
 // Fetch helper — native fetch() replacing Node https.get
 // ---------------------------------------------------------------------------
 
+function getApiErrorMessage(body, status) {
+  if (!body) return `HTTP ${status}`;
+  if (typeof body === 'string') return body;
+
+  const message = body.errorMessage
+    || body.message
+    || body.error?.message
+    || body.errors?.[0]?.message;
+  return message || `HTTP ${status}`;
+}
+
+function isRetryableApiError(status, message) {
+  if (status === 429 || status >= 500) return true;
+  if (status !== 403) return false;
+
+  const normalized = message.toLowerCase();
+  return normalized.includes('per second')
+    || normalized.includes('rate limit')
+    || normalized.includes('too many requests');
+}
+
 async function apiFetch(url) {
   const res = await fetch(url);
-  if (res.status === 403) throw new Error('403 Forbidden - possibly rate limited');
-  if (res.status === 429) throw new Error('Rate limited - too many requests');
-  if (!res.ok) throw new Error(`API returned ${res.status}`);
+  if (!res.ok) {
+    const contentType = res.headers.get('content-type') || '';
+    let body;
+    try {
+      body = contentType.includes('json') ? await res.json() : await res.text();
+    } catch {
+      body = null;
+    }
+
+    const upstreamMessage = getApiErrorMessage(body, res.status);
+    const error = new Error(`Best Buy API HTTP ${res.status}: ${upstreamMessage}`);
+    error.status = res.status;
+    error.retryable = isRetryableApiError(res.status, upstreamMessage);
+    throw error;
+  }
   return res.json();
 }
 
@@ -262,7 +293,7 @@ async function fetchCategoryOffers(apiKey, categoryId, categoryName) {
 
   console.log(`  Fetching ${categoryName}...`);
 
-  while (hasMore) {
+  while (hasMore && page <= MAX_CATEGORY_PAGES) {
     try {
       const url = `${baseUrl}&page=${page}`;
       const data = await apiFetch(url);
@@ -270,7 +301,7 @@ async function fetchCategoryOffers(apiKey, categoryId, categoryName) {
       retryCount = 0;
 
       if (data.results && data.results.length > 0) {
-        const totalPages = data.metadata?.page?.total || 1;
+        const totalPages = Math.min(data.metadata?.page?.total || 1, MAX_CATEGORY_PAGES);
         console.log(`    Page ${page}/${totalPages}: ${data.results.length} products`);
         allOffers = allOffers.concat(data.results);
 
@@ -285,13 +316,13 @@ async function fetchCategoryOffers(apiKey, categoryId, categoryName) {
       }
     } catch (e) {
       console.log(`    Page ${page} failed: ${e.message}`);
-      if (e.message.includes('403') && retryCount < MAX_RETRIES) {
+      if (e.retryable && retryCount < MAX_RETRIES) {
         retryCount++;
         console.log(`    Rate limited, waiting 3s... (retry ${retryCount}/${MAX_RETRIES})`);
         await delay(3000);
         continue;
       }
-      hasMore = false;
+      throw e;
     }
   }
 
@@ -309,7 +340,7 @@ async function fetchClearanceProducts(apiKey, categoryId, categoryName) {
 
   console.log(`  Fetching ${categoryName} clearance...`);
 
-  while (hasMore) {
+  while (hasMore && page <= MAX_CATEGORY_PAGES) {
     try {
       const url = `${baseUrl}&page=${page}`;
       const data = await apiFetch(url);
@@ -317,7 +348,7 @@ async function fetchClearanceProducts(apiKey, categoryId, categoryName) {
       retryCount = 0;
 
       if (data.products && data.products.length > 0) {
-        const totalPages = data.totalPages || 1;
+        const totalPages = Math.min(data.totalPages || 1, MAX_CATEGORY_PAGES);
         console.log(`    Page ${page}/${totalPages}: ${data.products.length} clearance items`);
         allProducts = allProducts.concat(data.products);
 
@@ -332,13 +363,13 @@ async function fetchClearanceProducts(apiKey, categoryId, categoryName) {
       }
     } catch (e) {
       console.log(`    Page ${page} failed: ${e.message}`);
-      if (e.message.includes('403') && retryCount < MAX_RETRIES) {
+      if (e.retryable && retryCount < MAX_RETRIES) {
         retryCount++;
         console.log(`    Rate limited, waiting 3s... (retry ${retryCount}/${MAX_RETRIES})`);
         await delay(3000);
         continue;
       }
-      hasMore = false;
+      throw e;
     }
   }
 
@@ -383,12 +414,12 @@ async function fetchDealsBySearch(apiKey, searchTerm, dealType) {
       }
     } catch (e) {
       console.log(`    Page ${page} failed: ${e.message}`);
-      if (e.message.includes('403') && retryCount < MAX_RETRIES) {
+      if (e.retryable && retryCount < MAX_RETRIES) {
         retryCount++;
         await delay(3000);
         continue;
       }
-      hasMore = false;
+      throw e;
     }
   }
 
@@ -412,7 +443,7 @@ async function fetchProductsBySearch(apiKey, searchTerm) {
   let hasMore = true;
   let retryCount = 0;
   const MAX_RETRIES = 3;
-  const MAX_PAGES = 5;
+  const MAX_PAGES = OPEN_BOX_SEARCH_MAX_PAGES;
 
   console.log(`  Searching products for "${searchTerm}"...`);
 
@@ -438,31 +469,30 @@ async function fetchProductsBySearch(apiKey, searchTerm) {
       }
     } catch (e) {
       console.log(`    Product search page ${page} failed: ${e.message}`);
-      if ((e.message.includes('403') || e.message.includes('429')) && retryCount < MAX_RETRIES) {
+      if (e.retryable && retryCount < MAX_RETRIES) {
         retryCount++;
         await delay(3000);
         continue;
       }
-      hasMore = false;
+      throw e;
     }
   }
 
   return allProducts;
 }
 
-async function fetchOpenBoxOffersForSku(apiKey, sku) {
-  const url = `https://api.bestbuy.com/beta/products/${encodeURIComponent(String(sku))}/openBox?apiKey=${apiKey}`;
+export async function fetchOpenBoxProductsForSkus(apiKey, skus) {
+  const products = [];
 
-  try {
+  for (let offset = 0; offset < skus.length; offset += OPEN_BOX_BATCH_SIZE) {
+    const batch = skus.slice(offset, offset + OPEN_BOX_BATCH_SIZE);
+    const filter = batch.map(sku => encodeURIComponent(String(sku))).join(',');
+    const url = `https://api.bestbuy.com/beta/products/openBox(sku%20in(${filter}))?apiKey=${apiKey}`;
     const data = await apiFetch(url);
-    const results = data.results || [];
-    return results.flatMap(result => result.offers || []);
-  } catch (e) {
-    if (!e.message.includes('403') && !e.message.includes('404')) {
-      console.log(`    Open Box lookup failed for SKU ${sku}: ${e.message}`);
-    }
-    return [];
+    products.push(...(data.results || []));
   }
+
+  return products;
 }
 
 function isRelevantComputerProduct(product) {
@@ -477,31 +507,40 @@ function isRelevantComputerProduct(product) {
 
 async function fetchOpenBoxDealsBySearch(apiKey, searchTerms, existingDealIds) {
   const deals = [];
-  const checkedSkus = new Set();
+  const productsBySku = new Map();
 
   console.log('Fetching supplemental Open Box items by product search...');
 
   for (const term of searchTerms) {
     const products = await fetchProductsBySearch(apiKey, term);
+    let addedForTerm = 0;
 
     for (const product of products) {
       const sku = String(product.sku || '');
-      if (!sku || checkedSkus.has(sku) || !isRelevantComputerProduct(product)) continue;
-      checkedSkus.add(sku);
-
-      const offers = await fetchOpenBoxOffersForSku(apiKey, sku);
-      for (const offer of offers) {
-        const deal = normalizeOffer(product, offer);
-        if (existingDealIds.has(deal.id)) continue;
-        existingDealIds.add(deal.id);
-        deals.push(deal);
-      }
-
-      await delay(150);
+      if (!sku || productsBySku.has(sku) || !isRelevantComputerProduct(product)) continue;
+      productsBySku.set(sku, product);
+      addedForTerm++;
+      if (addedForTerm >= OPEN_BOX_SEARCH_MAX_SKUS_PER_TERM) break;
     }
 
-    console.log(`    "${term}" added ${deals.length} supplemental Open Box deals so far`);
+    console.log(`    "${term}" added ${addedForTerm} Open Box candidates`);
     await delay(1000);
+  }
+
+  const openBoxProducts = await fetchOpenBoxProductsForSkus(apiKey, [...productsBySku.keys()]);
+  for (const openBoxProduct of openBoxProducts) {
+    const sku = String(openBoxProduct.sku || '');
+    const product = {
+      ...(productsBySku.get(sku) || {}),
+      ...openBoxProduct,
+    };
+
+    for (const offer of openBoxProduct.offers || []) {
+      const deal = normalizeOffer(product, offer);
+      if (existingDealIds.has(deal.id)) continue;
+      existingDealIds.add(deal.id);
+      deals.push(deal);
+    }
   }
 
   return deals;
@@ -511,26 +550,14 @@ async function fetchOpenBoxDealsBySearch(apiKey, searchTerms, existingDealIds) {
 // Main entry point
 // ---------------------------------------------------------------------------
 
-export async function fetchDeals(apiKey, env) {
-  const cacheTtl = parseInt(env.CACHE_TTL_SECONDS || '3600', 10) * 1000;
-
-  // Check KV cache
-  const cached = await env.DEAL_CACHE.get('bestbuy', { type: 'json' });
-  if (cached && (Date.now() - cached.timestamp) < cacheTtl) {
-    console.log(`Using cached Best Buy data (${Math.round((Date.now() - cached.timestamp) / 1000 / 60)}m old)`);
-    return cached.deals;
+async function fetchFreshDeals(apiKey) {
+  if (!apiKey) {
+    throw new Error('Best Buy API key is not configured');
   }
 
-  console.log('Fetching fresh Best Buy Open Box and Clearance data...');
-
-  // Validate API key
-  try {
-    const testUrl = `https://api.bestbuy.com/v1/products(sku=6593548)?apiKey=${apiKey}&format=json&show=sku`;
-    await apiFetch(testUrl);
-    console.log('API key valid');
-  } catch (e) {
-    throw new Error('Invalid API key. Get a free key at https://developer.bestbuy.com/');
-  }
+  const testUrl = `https://api.bestbuy.com/v1/products(sku=6593548)?apiKey=${apiKey}&format=json&show=sku`;
+  await apiFetch(testUrl);
+  console.log('Best Buy API key accepted');
 
   const categories = Object.keys(CATEGORY_IDS);
   let allDeals = [];
@@ -602,17 +629,101 @@ export async function fetchDeals(apiKey, env) {
       await delay(2000);
     } catch (e) {
       console.log(`  Search for "${term}" failed: ${e.message}`);
+      throw e;
     }
   }
 
   console.log(`Total Best Buy deals: ${allDeals.length} (Open Box + Clearance + Search)`);
 
-  // Write to KV cache (auto-expire after 1 hour)
-  await env.DEAL_CACHE.put(
-    'bestbuy',
-    JSON.stringify({ timestamp: Date.now(), deals: allDeals }),
-    { expirationTtl: 3600 }
-  );
-
   return allDeals;
+}
+
+export async function fetchDealsResult(apiKey, env, { forceRefresh = false } = {}) {
+  const cacheTtlSeconds = parseInt(
+    env.BESTBUY_CACHE_TTL_SECONDS || String(DEFAULT_CACHE_TTL_SECONDS),
+    10,
+  );
+  const cacheRetentionSeconds = Math.max(
+    parseInt(env.BESTBUY_CACHE_RETENTION_SECONDS || String(DEFAULT_CACHE_RETENTION_SECONDS), 10),
+    cacheTtlSeconds,
+  );
+  const storedCache = await env.DEAL_CACHE.get('bestbuy', { type: 'json' });
+  const storedAgeMs = storedCache ? Math.max(0, Date.now() - storedCache.timestamp) : null;
+  const cached = storedCache && Number.isFinite(storedAgeMs)
+    && storedAgeMs < MAX_CACHE_AGE_SECONDS * 1000
+    ? storedCache
+    : null;
+  const ageMs = cached ? storedAgeMs : null;
+  const stale = cached
+    ? ageMs >= cacheTtlSeconds * 1000 || Boolean(cached.lastRefreshError)
+    : false;
+
+  // HTTP requests only read the snapshot. The scheduled job owns routine refreshes,
+  // preventing concurrent requests from multiplying upstream API usage.
+  if (cached && !forceRefresh) {
+    console.log(`Using ${stale ? 'stale ' : ''}cached Best Buy data (${Math.round(ageMs / 60000)}m old)`);
+    return {
+      deals: cached.deals,
+      cached: true,
+      stale,
+      timestamp: cached.timestamp,
+      ...(cached.lastRefreshError ? { upstreamError: cached.lastRefreshError } : {}),
+    };
+  }
+
+  console.log('Fetching fresh Best Buy Open Box and Clearance data...');
+
+  try {
+    const deals = await fetchFreshDeals(apiKey);
+    const timestamp = Date.now();
+    await env.DEAL_CACHE.put(
+      'bestbuy',
+      JSON.stringify({ timestamp, deals }),
+      { expirationTtl: Math.min(cacheRetentionSeconds, MAX_CACHE_AGE_SECONDS) },
+    );
+
+    return { deals, cached: false, stale: false, timestamp };
+  } catch (error) {
+    console.error(JSON.stringify({
+      event: 'bestbuy_refresh_failed',
+      error: error.message,
+      staleCacheAvailable: Boolean(cached),
+    }));
+
+    if (!cached) throw error;
+
+    const remainingPolicySeconds = Math.floor(MAX_CACHE_AGE_SECONDS - ageMs / 1000);
+    const staleRetentionSeconds = Math.min(cacheRetentionSeconds, remainingPolicySeconds);
+    if (staleRetentionSeconds >= 60) {
+      try {
+        await env.DEAL_CACHE.put(
+          'bestbuy',
+          JSON.stringify({
+            ...cached,
+            lastRefreshAttemptAt: Date.now(),
+            lastRefreshError: error.message,
+          }),
+          { expirationTtl: staleRetentionSeconds },
+        );
+      } catch (cacheError) {
+        console.error(JSON.stringify({
+          event: 'bestbuy_stale_cache_extension_failed',
+          error: cacheError.message,
+        }));
+      }
+    }
+
+    return {
+      deals: cached.deals,
+      cached: true,
+      stale: true,
+      timestamp: cached.timestamp,
+      upstreamError: error.message,
+    };
+  }
+}
+
+export async function fetchDeals(apiKey, env, options) {
+  const result = await fetchDealsResult(apiKey, env, options);
+  return result.deals;
 }

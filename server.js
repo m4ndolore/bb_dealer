@@ -14,7 +14,8 @@
  */
 
 // Load environment variables from .env.local
-require('dotenv').config({ path: '.env.local' });
+require('dotenv').config({ path: [pathForEnv('.env.local'), pathForEnv('.env')], quiet: true });
+function pathForEnv(name) { return require('path').join(__dirname, name); }
 
 const http = require('http');
 const https = require('https');
@@ -181,7 +182,7 @@ const HTML = `<!DOCTYPE html>
     let sourceFilter = 'all';
     let postalCode = localStorage.getItem('bb-postal-code') || '';
     let storeModal = null; // {sku, stores, loading, error}
-    let activeTab = localStorage.getItem('bb-active-tab') || 'all';
+    let activeTab = new URLSearchParams(location.search).get('scope') === 'all' ? (localStorage.getItem('bb-active-tab') || 'all') : 'all';
     let minDiscountFilter = parseInt(localStorage.getItem('bb-min-discount') || '0');
     let minPriceFilter = parseInt(localStorage.getItem('bb-min-price') || '0');
     let maxPriceFilter = parseInt(localStorage.getItem('bb-max-price') || '10000');
@@ -209,7 +210,8 @@ const HTML = `<!DOCTYPE html>
         if (forceRefresh) sourceErrors = [];
         render();
 
-        const res = await fetch(forceRefresh ? '/api/products?forceRefresh=true' : '/api/products');
+        const scope = new URLSearchParams(location.search).get('scope') === 'all' ? 'all' : 'macbooks';
+        const res = await fetch('/api/products?scope=' + scope + '&forceRefresh=' + forceRefresh);
         const data = await res.json();
         if (data.error) throw new Error(data.error);
         products = data.products;
@@ -261,13 +263,11 @@ const HTML = `<!DOCTYPE html>
 
     // Map our condition names to BB's condition codes
     function getConditionCode(condition) {
-      // Based on observation: "0" = fair from the URL pattern
-      // Need to test others, but likely: 0=fair, 1=satisfactory, 2=good, 3=excellent
+      // Verified against Best Buy open_box_conditions and Safari capture, 2026-09-15.
       if (condition.includes('Fair')) return '0';
-      if (condition.includes('Satisfactory')) return '1';
-      if (condition.includes('Good')) return '2';
-      if (condition.includes('Excellent')) return '3';
-      return '0'; // Default to fair
+      if (condition.includes('Good')) return '1';
+      if (condition.includes('Excellent')) return '2';
+      return null;
     }
 
     async function findStores(sku, condition = 'Open-Box Fair', source = 'bestbuy', productUrl = '') {
@@ -292,6 +292,7 @@ const HTML = `<!DOCTYPE html>
         } else {
           // Best Buy uses condition codes
           const conditionCode = getConditionCode(condition);
+          if (conditionCode === null) throw new Error('Unsupported open-box condition');
           const params = new URLSearchParams({
             zipCode: postalCode,
             condition: conditionCode
@@ -312,6 +313,8 @@ const HTML = `<!DOCTYPE html>
           loading: false,
           error: null,
           buttonState: data.buttonState,
+          shipping: data.shipping,
+          uncertainStores: data.uncertainStores || [],
           product
         };
       } catch (e) {
@@ -391,6 +394,8 @@ const HTML = `<!DOCTYPE html>
                 <button onclick="closeModal()" class="text-gray-400 hover:text-white text-2xl">&times;</button>
               </div>
 
+              \${storeModal.shipping ? \`<p class="text-gray-300 mb-3">Shipping to \${storeModal.shipping.zipCode}: \${storeModal.shipping.available ? 'Available' : 'Unavailable'}</p>\` : ''}
+              \${storeModal.uncertainStores?.length ? \`<p class="text-amber-300 mb-3">\${storeModal.uncertainStores.length} other store(s) report inventory without a verified pickup quantity. Check with the store.</p>\` : ''}
               \${storeModal.loading ? \`
                 <div class="text-center py-8">
                   <div class="text-3xl animate-spin mb-2">⏳</div>
@@ -407,7 +412,7 @@ const HTML = `<!DOCTYPE html>
               \` : storeModal.stores.length === 0 ? \`
                 <div class="text-center py-8">
                   <div class="text-3xl mb-2">😔</div>
-                  <p class="text-gray-400">No stores near \${postalCode} have this item in stock.</p>
+                  <p class="text-gray-400">No verified pickup stock found near \${postalCode}.</p>
                   <p class="text-gray-500 text-sm mt-2">\${storeModal.source === 'microcenter' ? 'Check the product page for availability' : 'Try a different condition'}</p>
                   <a href="\${storeModal.product?.url || '#'}"
                      target="_blank"
@@ -427,12 +432,12 @@ const HTML = `<!DOCTYPE html>
                           <div class="font-semibold text-white text-lg">\${store.name}</div>
                           <div class="text-sm text-gray-400">\${store.address || ''}</div>
                           <div class="text-sm text-gray-400">\${store.city ? store.city + ', ' : ''}\${store.state || ''} \${store.zipCode || store.zip || ''}</div>
-                          \${store.stockCount ? \`<div class="text-xs text-green-400 mt-1">\${store.stockCount} in stock</div>\` : ''}
+                          \${store.stockCount || store.quantity ? \`<div class="text-xs text-green-400 mt-1">\${store.stockCount || store.quantity} in stock</div>\` : ''}
                           \${store.phone ? \`<div class="text-xs text-gray-500 mt-1">\${store.phone}</div>\` : ''}
                         </div>
                         <div class="text-right">
                           <div class="text-xs text-gray-400">Store ID</div>
-                          <div class="text-lg font-bold text-blue-400">\${store.storeId || ''}</div>
+                          <div class="text-lg font-bold text-blue-400">\${store.storeId || store.id || ''}</div>
                         </div>
                       </div>
                     </div>
@@ -453,9 +458,13 @@ const HTML = `<!DOCTYPE html>
         <div class="flex flex-col md:flex-row md:items-center justify-between mb-6 gap-4">
           <div>
             <h1 class="text-2xl md:text-3xl font-bold text-blue-400">Tech Deal Finder</h1>
-            <p class="text-gray-400 text-sm mt-1">Open-box deals from multiple sources • \${lastLoadedAt ? 'Loaded ' + new Date(lastLoadedAt).toLocaleString() : 'Loading...'}</p>
+            <p class="text-gray-400 text-sm mt-1">Open-box deals • \${lastLoadedAt ? 'Loaded ' + new Date(lastLoadedAt).toLocaleString() : 'Loading...'}</p>
           </div>
           <div class="flex gap-2 items-center">
+            <a href="https://thrifty.buildwith.dad"
+               class="px-4 py-2 bg-amber-700 hover:bg-amber-600 rounded-lg font-medium transition whitespace-nowrap">
+              🛒 Thrifty
+            </a>
             <div class="flex items-center gap-2 bg-gray-800 rounded-lg px-3 py-2">
               <span class="text-gray-400 text-sm">📍</span>
               <input type="text" 
@@ -677,7 +686,7 @@ const HTML = `<!DOCTYPE html>
         </div>
 
         <div class="mt-6 text-center text-sm text-gray-500">
-          <p>Tech deals from multiple sources • Refresh page to check for new inventory</p>
+          <p><a href="/" class="underline">M-series MacBooks</a> · <a href="/?scope=all" class="underline">All retailers</a> · <a href="https://thrifty.buildwith.dad" class="underline">Thrifty board</a> · Refresh to check for new inventory</p>
           <p class="mt-1 text-xs">\${postalCode ? \`Searching near \${postalCode}\` : 'Enter zip code to find in-store items near you'}</p>
         </div>
       \`;
@@ -883,48 +892,27 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   
-  // Open-box store availability endpoint (calls CF Worker)
+  // Local lookup: direct HTTP first, Chromium only when needed.
   if (url.pathname.startsWith('/api/openbox-stores/')) {
     res.setHeader('Content-Type', 'application/json');
-
-    const sku = url.pathname.split('/api/openbox-stores/')[1];
-    const zipCode = url.searchParams.get('zipCode');
-    const condition = url.searchParams.get('condition') || '0';
-
-    if (!sku || !zipCode) {
-      res.end(JSON.stringify({ error: 'SKU and zipCode required' }));
-      return;
-    }
-
-    const workerUrl = process.env.STORE_WORKER_URL;
-    if (!workerUrl) {
-      res.end(JSON.stringify({ error: 'STORE_WORKER_URL not configured', stores: [] }));
-      return;
-    }
-
-    console.log(`Fetching open-box stores for SKU ${sku}, condition ${condition}, zip ${zipCode} via CF Worker...`);
-
+    const { lookupStores, validate } = require('./lib/store-availability');
+    const options = {
+      sku: url.pathname.split('/api/openbox-stores/')[1],
+      zipCode: url.searchParams.get('zipCode') || url.searchParams.get('zip'),
+      condition: url.searchParams.get('condition') || '0',
+      nationwide: url.searchParams.get('nationwide') === 'true',
+      mode: process.env.STORE_MODE || 'auto',
+      headless: process.env.HEADLESS === 'true',
+      log: message => console.log(`  Availability: ${message}`)
+    };
+    try { validate(options); }
+    catch (e) { res.statusCode = 400; res.end(JSON.stringify({ error: e.message, stores: [] })); return; }
     try {
-      const params = new URLSearchParams({ sku, zipCode, condition });
-      const workerRes = await new Promise((resolve, reject) => {
-        const proto = workerUrl.startsWith('https') ? https : http;
-        proto.get(`${workerUrl}/api/store-availability?${params}`, { timeout: 90000 }, (r) => {
-          let data = '';
-          r.on('data', chunk => data += chunk);
-          r.on('end', () => {
-            try {
-              resolve(JSON.parse(data));
-            } catch (e) {
-              reject(new Error('Failed to parse Worker response'));
-            }
-          });
-        }).on('error', reject);
-      });
-
-      console.log(`  Found ${workerRes.stores?.length || 0} stores via Worker`);
-      res.end(JSON.stringify(workerRes));
+      const result = await lookupStores(options);
+      if (result.status === 'error') res.statusCode = 502;
+      res.end(JSON.stringify(result));
     } catch (e) {
-      console.log(`  Worker error: ${e.message}`);
+      res.statusCode = 502;
       res.end(JSON.stringify({ error: e.message, stores: [] }));
     }
     return;
@@ -1116,6 +1104,19 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   
+  // Fresh, focused listing for the local M-series finder.
+  if (url.pathname === '/api/macbooks' || (url.pathname === '/api/products' && url.searchParams.get('scope') !== 'all')) {
+    res.setHeader('Content-Type', 'application/json');
+    try {
+      const data = await require('./lib/macbook-listing').listMacBooks(API_KEY, console.log);
+      res.end(JSON.stringify({ ...data, products: data.deals, errors: [], sources: { bestbuy: { count: data.offerCount, success: true, timestamp: data.generatedAt } } }));
+    } catch (e) {
+      res.statusCode = 502;
+      res.end(JSON.stringify({ error: e.message }));
+    }
+    return;
+  }
+
   // Products API endpoint
   if (url.pathname === '/api/products') {
     res.setHeader('Content-Type', 'application/json');
@@ -1159,7 +1160,7 @@ const server = http.createServer(async (req, res) => {
   res.end(HTML);
 });
 
-server.listen(PORT, () => {
+if (require.main === module) server.listen(PORT, () => {
   console.log(`
 ╔═══════════════════════════════════════════════════════════╗
 ║  Tech Deal Finder                                         ║
@@ -1169,3 +1170,5 @@ ${API_KEY ? '║  API Key: ✓ Configured                                    ║
 ╚═══════════════════════════════════════════════════════════╝
 `);
 });
+
+module.exports = { HTML };

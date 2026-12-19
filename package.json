@@ -5,7 +5,9 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "postinstall": "npx playwright install chromium firefox webkit"
+    "postinstall": "npx playwright install chromium firefox webkit",
+    "find": "node scripts/find-macbooks.cjs",
+    "test": "node --test test/*.test.cjs"
   },
   "dependencies": {
     "dotenv": "^17.2.3",

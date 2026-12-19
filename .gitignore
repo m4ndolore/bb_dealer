@@ -3,3 +3,14 @@ node_modules/
 .worktrees/
 cache/
 .wrangler/
+
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+
+.dev.vars
+.dev.vars.*
+worker/public/
+worker/dist/
+worker/worker-configuration.d.ts
