@@ -26,7 +26,7 @@ DEFAULT_ZIP = "96813"
 SCHEDULED_STORE_LIMIT = "3"
 
 [triggers]
-crons = ["0 0,12 * * *"]
+crons = ["30 0,12 * * *"]  # offset from wrangler.toml cron; both share one API key
 
 [observability]
 enabled = true
