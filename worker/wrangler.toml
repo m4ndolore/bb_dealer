@@ -5,6 +5,8 @@ compatibility_date = "2026-05-30"
 
 [vars]
 CACHE_TTL_SECONDS = "3600"
+BESTBUY_CACHE_TTL_SECONDS = "43200"
+BESTBUY_CACHE_RETENTION_SECONDS = "172800"
 
 [[kv_namespaces]]
 binding = "DEAL_CACHE"
@@ -13,6 +15,9 @@ id = "337df654671b4347aa4ba4b78904bf0b"
 [browser]
 binding = "BROWSER"
 
-# Warm the product cache every hour
+# Refresh the product cache every 12 hours (UTC)
 [triggers]
-crons = ["0 * * * *"]
+crons = ["0 0,12 * * *"]
+
+[observability]
+enabled = true

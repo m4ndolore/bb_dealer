@@ -2,7 +2,7 @@
  * API handler implementations for the unified Worker
  */
 
-import { fetchDeals as fetchBestBuyDeals } from './bestbuy.js';
+import { fetchDealsResult as fetchBestBuyDeals } from './bestbuy.js';
 import { fetchDeals as fetchMicrocenterDeals } from './microcenter.js';
 import { fetchDeals as fetchAafesDeals } from './aafes.js';
 
@@ -12,8 +12,8 @@ const METRO_ZIPS = ['10001', '90001', '60601', '77001', '98101', '33101', '80201
 // Source adapters: name → fetch function
 const SOURCES = {
   bestbuy: (env) => fetchBestBuyDeals(env.BESTBUY_API_KEY, env),
-  microcenter: (env) => fetchMicrocenterDeals(env),
-  aafes: (env) => fetchAafesDeals(env),
+  microcenter: async (env) => ({ deals: await fetchMicrocenterDeals(env) }),
+  aafes: async (env) => ({ deals: await fetchAafesDeals(env) }),
 };
 
 /**
@@ -30,8 +30,8 @@ export async function handleProducts(url, env) {
       .map(async (name) => {
         const start = Date.now();
         try {
-          const deals = await SOURCES[name](env);
-          return { name, deals, duration: Date.now() - start, success: true };
+          const sourceResult = await SOURCES[name](env);
+          return { name, ...sourceResult, duration: Date.now() - start, success: true };
         } catch (e) {
           return { name, deals: [], duration: Date.now() - start, success: false, error: e.message };
         }
@@ -47,6 +47,13 @@ export async function handleProducts(url, env) {
     sources[r.name] = { count: r.deals.length, duration: r.duration, success: r.success };
     if (r.success) {
       allDeals.push(...r.deals);
+      if (r.cached !== undefined) sources[r.name].cached = r.cached;
+      if (r.stale !== undefined) sources[r.name].stale = r.stale;
+      if (r.timestamp !== undefined) sources[r.name].timestamp = r.timestamp;
+      if (r.upstreamError) {
+        sources[r.name].warning = r.upstreamError;
+        errors.push({ source: r.name, error: r.upstreamError, stale: true });
+      }
     } else {
       sources[r.name].error = r.error;
       errors.push({ source: r.name, error: r.error });

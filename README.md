@@ -87,3 +87,78 @@ node scripts/test-availability.js --sku 6602752 --conditions fair,good,excellent
 node scripts/test-availability.js --sku 6602747 --conditions fair,good,excellent --zip 30303
 node scripts/test-store-scan.js --storeId 2651 --q "macbook pro m4 max 36gb 1tb"
 ```
+
+## Local revival (September 2026)
+
+Use Node 20+ and keep `BESTBUY_API_KEY` in `.env.local` or `.env` (both ignored).
+Do not paste API response metadata or product API links into logs: Best Buy
+includes the key in those fields. Environment variables override dotenv files.
+
+```sh
+env -u NODE_OPTIONS npm install
+env -u NODE_OPTIONS npm start
+# Fresh M-series listing, counts, and best discounts:
+env -u NODE_OPTIONS npm run find -- --zip 96813 --list-only --limit 5
+# Include store checks for the top offers:
+env -u NODE_OPTIONS npm run find -- --zip 96813 --limit 5
+# Direct-only diagnostic (no GUI); positional arguments still work:
+env -u NODE_OPTIONS node fetch-stores.js 6602752 --zip 90001 --condition 0 --mode direct
+# Optional broader search:
+env -u NODE_OPTIONS node fetch-stores.js 6602752 --zip 96813 --condition 0 --nationwide
+```
+
+`--mode auto` tries desktop-header HTTP requests before visible Chromium.
+`--headless` selects headless Chromium; `HEADLESS=true` also works. Each HTTP
+request has a 15-second deadline and exponential retry backoff (`--retries 0–5`,
+default 2). Browser attempts wait for the matching availability response rather
+than DOM readiness, have a 60-second navigation deadline, and retry at most once.
+The availability route now runs locally and does not require `STORE_WORKER_URL`.
+Local ZIP search is the default; nationwide scans are explicitly opt-in and cover
+14 metro ZIPs, not every US store. Partial searches include `errors` and
+`searchedZips`; a total lookup failure exits the CLI with status 1 and returns
+HTTP 502 from the server. Verified empty stock is a successful `status: "empty"`.
+
+The frontend and `/api/products` default to the focused M-series listing at
+localhost:3000. Use `/?scope=all` (or `/api/products?scope=all`) for the existing
+broad multi-retailer aggregation, which exceeded 240 seconds during verification.
+`/api/macbooks` provides a fresh focused M-series listing with counts, using the
+same product fields. `npm run find -- --json` outputs structured summary data.
+Prices are public offer prices; they are not verified per-store quotes.
+
+Live verification found 280 laptop products, 60 M-series MacBooks and 147 offers.
+**Store availability is still unverified on this connection:** the direct endpoint
+returns HTTP 200 but `condition: null` and empty locations, while visible Chromium
+and Firefox navigation is reset or times out. The finder treats this as an error,
+not proof that a product is sold out. No incoming cookie was needed for the direct
+HTTP response; that does not establish what a valid stock response requires.
+
+A self-contained Cloudflare path is now available in
+[`worker/CLOUDFLARE.md`](worker/CLOUDFLARE.md), with a separate
+`worker/wrangler.cloud.toml` configuration. Remote preview verified frontend and
+listing delivery; Best Buy still blocks store lookup (HTTP 520 and browser
+navigation timeout). No production deployment has been performed.
+
+Run regression checks with `env -u NODE_OPTIONS npm test`.
+# Current availability path — September 16, 2026
+
+The finder now tries Best Buy's drawer fulfillment endpoint first:
+`GET /gateway/graphql/fulfillment?variables=...`. It works from the laptop and
+Gauntlet without browser cookies. ZIP codes resolve through the official Stores
+API; pickup and shipping are checked for the requested open-box condition.
+
+```sh
+env -u NODE_OPTIONS npm start
+env -u NODE_OPTIONS node fetch-stores.js 6397846 --zip 96801 --condition 0 --mode direct
+env -u NODE_OPTIONS npm run find -- --zip 96801 --mode direct --limit 3
+```
+
+The frontend at http://localhost:3000 shows verified pickup quantities, separate
+shipping status, and a notice where nearby inventory lacks a confirmed pickup
+quantity. Unknown inventory is not counted as stock. Legacy REST/browser paths
+remain fallbacks. `--mode homelab` is an optional SSH path through Gauntlet's Node
+helper; it does not need the manual browser container. The default local mode
+does not require Gauntlet.
+
+Cloudflare's remote preview still receives HTTP 520 from Best Buy's fulfillment
+endpoint. Production deployment has not been performed. See
+[drawer findings](docs/DRAWER_FINDINGS.md) and [Cloudflare status](worker/CLOUDFLARE.md).

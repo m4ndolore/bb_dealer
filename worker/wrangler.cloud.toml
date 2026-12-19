@@ -1,0 +1,32 @@
+# Self-contained deployment. Existing wrangler.toml remains the relay deployment.
+name = "bestbuy-finder-cloud"
+main = "src/cloud.js"
+compatibility_date = "2026-09-11"
+compatibility_flags = ["nodejs_compat"]
+
+[build]
+command = "node ../scripts/build-worker-assets.cjs"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*", "/health"]
+
+[browser]
+binding = "MYBROWSER"
+remote = true
+
+[[kv_namespaces]]
+binding = "DEAL_CACHE"
+# Reuse the existing namespace with isolated cloud:v1:* keys.
+id = "337df654671b4347aa4ba4b78904bf0b"
+
+[vars]
+DEFAULT_ZIP = "96813"
+SCHEDULED_STORE_LIMIT = "3"
+
+[triggers]
+crons = ["0 0,12 * * *"]
+
+[observability]
+enabled = true
