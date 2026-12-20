@@ -29,3 +29,13 @@ test('ZIP resolves a nearby store and uses cookie-free GET fulfillment',async()=
   assert.equal(input.shipping.destinationZipCode,'96801');assert.equal(input.inStorePickup.storeId,'763');
   assert.equal(fulfillmentUrl(options).pathname,'/gateway/graphql/fulfillment');
 });
+test('a null store means shipping only, with no nearby-store API call',async()=>{
+  const urls=[];
+  await fetchFulfillment({...options,storeId:null},undefined,async url=>{
+    urls.push(new URL(url));
+    return Response.json({data:{fulfillmentOptions:{buttonStates:[{skuId:options.sku,condition:'OPEN_BOX_FAIR',buttonState:'SOLD_OUT'}],
+      shippingDetails:[{sku:options.sku,destinationZipCode:options.zipCode,shippingAvailability:[{condition:'OPEN_BOX_FAIR',shippingEligible:false}]}]}}});
+  });
+  assert.equal(urls.length,1);assert.equal(urls[0].hostname,'www.bestbuy.com');
+  assert.equal(JSON.parse(urls[0].searchParams.get('variables')).fulfillmentOptionsInput.inStorePickup,undefined);
+});

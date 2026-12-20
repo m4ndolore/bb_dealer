@@ -1,22 +1,11 @@
 {
   "name": "bestbuy-macbook-finder",
-  "version": "1.0.0",
-  "description": "Find open-box M4/M5 MacBook deals on Best Buy",
-  "main": "server.js",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Open-box MacBook finder: Cloudflare Worker GUI with a homelab stock relay",
   "scripts": {
-    "start": "node server.js",
-    "postinstall": "npx playwright install chromium firefox webkit",
-    "find": "node scripts/find-macbooks.cjs",
+    "relay": "node relay/server.js",
     "test": "node --test test/*.test.cjs"
   },
-  "dependencies": {
-    "dotenv": "^17.2.3",
-    "playwright": "^1.40.0"
-  },
-  "keywords": [
-    "bestbuy",
-    "macbook",
-    "deals"
-  ],
   "license": "MIT"
 }

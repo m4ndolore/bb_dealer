@@ -20,6 +20,10 @@
 
   <script>
     let products = [];
+    let sourceStatus = {};
+    let sourceErrors = [];
+    let lastLoadedAt = null;
+    let loadingProducts = false;
     let sortField = 'discount';
     let sortDir = 'desc';
     let processorFilter = 'all';
@@ -32,7 +36,6 @@
     let sourceFilter = 'all';
     let postalCode = localStorage.getItem('bb-postal-code') || '';
     let storeModal = null; // {sku, stores, loading, error}
-    let activeTab = localStorage.getItem('bb-active-tab') || 'all';
     let minDiscountFilter = parseInt(localStorage.getItem('bb-min-discount') || '0');
     let minPriceFilter = parseInt(localStorage.getItem('bb-min-price') || '0');
     let maxPriceFilter = parseInt(localStorage.getItem('bb-max-price') || '10000');
@@ -48,20 +51,25 @@
     };
 
     // Source definitions
-    const SOURCES = {
-      bestbuy: { name: 'Best Buy', color: 'blue' },
-      aafes: { name: 'AAFES', color: 'green' },
-      microcenter: { name: 'Micro Center', color: 'purple' }
-    };
+    const SOURCES = { bestbuy: { name: 'Best Buy', color: 'blue' } };
 
-    async function loadProducts() {
+    async function loadProducts(forceRefresh = false) {
       try {
+        loadingProducts = true;
+        if (forceRefresh) sourceErrors = [];
+        render();
+
         const res = await fetch('/api/products');
         const data = await res.json();
         if (data.error) throw new Error(data.error);
         products = data.products;
+        sourceStatus = data.sources || {};
+        sourceErrors = data.errors || [];
+        lastLoadedAt = data.generatedAt || Date.now();
+        loadingProducts = false;
         render();
       } catch (e) {
+        loadingProducts = false;
         document.getElementById('app').innerHTML = `
           <div class="bg-red-900/50 border border-red-700 rounded-xl p-6 text-center">
             <p class="text-red-200 text-lg">${e.message}</p>
@@ -74,12 +82,6 @@
     function savePostalCode(code) {
       postalCode = code;
       localStorage.setItem('bb-postal-code', code);
-      render();
-    }
-
-    function saveTab(tab) {
-      activeTab = tab;
-      localStorage.setItem('bb-active-tab', tab);
       render();
     }
 
@@ -103,13 +105,11 @@
 
     // Map our condition names to BB's condition codes
     function getConditionCode(condition) {
-      // Based on observation: "0" = fair from the URL pattern
-      // Need to test others, but likely: 0=fair, 1=satisfactory, 2=good, 3=excellent
+      // Verified against Best Buy open_box_conditions and Safari capture, 2026-09-15.
       if (condition.includes('Fair')) return '0';
-      if (condition.includes('Satisfactory')) return '1';
-      if (condition.includes('Good')) return '2';
-      if (condition.includes('Excellent')) return '3';
-      return '0'; // Default to fair
+      if (condition.includes('Good')) return '1';
+      if (condition.includes('Excellent')) return '2';
+      return null;
     }
 
     async function findStores(sku, condition = 'Open-Box Fair', source = 'bestbuy', productUrl = '') {
@@ -124,16 +124,9 @@
 
       try {
         let apiUrl;
-        if (source === 'microcenter') {
-          // Micro Center uses product URL for store availability
-          const params = new URLSearchParams({
-            zipCode: postalCode,
-            url: productUrl || product?.url || ''
-          });
-          apiUrl = `/api/microcenter-stores/${sku}?${params}`;
-        } else {
-          // Best Buy uses condition codes
+        {
           const conditionCode = getConditionCode(condition);
+          if (conditionCode === null) throw new Error('Unsupported open-box condition');
           const params = new URLSearchParams({
             zipCode: postalCode,
             condition: conditionCode
@@ -154,6 +147,8 @@
           loading: false,
           error: null,
           buttonState: data.buttonState,
+          shipping: data.shipping,
+          uncertainStores: data.uncertainStores || [],
           product
         };
       } catch (e) {
@@ -169,7 +164,6 @@
 
     function getFiltered() {
       return products
-        .filter(p => activeTab === 'all' || p.source === activeTab)
         .filter(p => categoryFilter === 'all' || p.category === categoryFilter)
         .filter(p => sourceFilter === 'all' || p.source === sourceFilter)
         .filter(p => brandFilter === 'all' || p.brand === brandFilter)
@@ -227,12 +221,14 @@
             <div class="bg-gray-800 rounded-2xl p-6 w-full max-w-lg max-h-[80vh] overflow-y-auto">
               <div class="flex justify-between items-start mb-4">
                 <div>
-                  <h2 class="text-xl font-bold text-white">${storeModal.source === 'microcenter' ? 'Micro Center' : 'Open-Box'} Pickup Locations</h2>
+                  <h2 class="text-xl font-bold text-white">Open-Box Pickup Locations</h2>
                   <p class="text-sm text-gray-400 mt-1">SKU ${storeModal.sku} · ${storeModal.condition}</p>
                 </div>
                 <button onclick="closeModal()" class="text-gray-400 hover:text-white text-2xl">&times;</button>
               </div>
 
+              ${storeModal.shipping ? `<p class="text-gray-300 mb-3">Shipping to ${storeModal.shipping.zipCode}: ${storeModal.shipping.available ? 'Available' : 'Unavailable'}</p>` : ''}
+              ${storeModal.uncertainStores?.length ? `<p class="text-amber-300 mb-3">${storeModal.uncertainStores.length} other store(s) report inventory without a verified pickup quantity. Check with the store.</p>` : ''}
               ${storeModal.loading ? `
                 <div class="text-center py-8">
                   <div class="text-3xl animate-spin mb-2">⏳</div>
@@ -243,14 +239,14 @@
                   <p class="text-red-200">${storeModal.error}</p>
                   <a href="${storeModal.product?.url || '#'}"
                      target="_blank" class="inline-block mt-3 text-yellow-400 hover:text-yellow-300">
-                    Check on ${storeModal.source === 'microcenter' ? 'microcenter.com' : 'bestbuy.com'} instead →
+                    Check on bestbuy.com instead →
                   </a>
                 </div>
               ` : storeModal.stores.length === 0 ? `
                 <div class="text-center py-8">
                   <div class="text-3xl mb-2">😔</div>
-                  <p class="text-gray-400">No stores near ${postalCode} have this item in stock.</p>
-                  <p class="text-gray-500 text-sm mt-2">${storeModal.source === 'microcenter' ? 'Check the product page for availability' : 'Try a different condition'}</p>
+                  <p class="text-gray-400">No verified pickup stock found near ${postalCode}.</p>
+                  <p class="text-gray-500 text-sm mt-2">Try a different condition</p>
                   <a href="${storeModal.product?.url || '#'}"
                      target="_blank"
                      class="inline-block mt-4 px-4 py-2 bg-yellow-500 hover:bg-yellow-400 text-black font-medium rounded-lg transition">
@@ -269,12 +265,12 @@
                           <div class="font-semibold text-white text-lg">${store.name}</div>
                           <div class="text-sm text-gray-400">${store.address || ''}</div>
                           <div class="text-sm text-gray-400">${store.city ? store.city + ', ' : ''}${store.state || ''} ${store.zipCode || store.zip || ''}</div>
-                          ${store.stockCount ? `<div class="text-xs text-green-400 mt-1">${store.stockCount} in stock</div>` : ''}
+                          ${store.stockCount || store.quantity ? `<div class="text-xs text-green-400 mt-1">${store.stockCount || store.quantity} in stock</div>` : ''}
                           ${store.phone ? `<div class="text-xs text-gray-500 mt-1">${store.phone}</div>` : ''}
                         </div>
                         <div class="text-right">
                           <div class="text-xs text-gray-400">Store ID</div>
-                          <div class="text-lg font-bold text-blue-400">${store.storeId || ''}</div>
+                          <div class="text-lg font-bold text-blue-400">${store.storeId || store.id || ''}</div>
                         </div>
                       </div>
                     </div>
@@ -284,7 +280,7 @@
                   <a href="${storeModal.product?.url || '#'}"
                      target="_blank"
                      class="inline-block px-6 py-2 bg-yellow-500 hover:bg-yellow-400 text-black font-medium rounded-lg transition">
-                    ${storeModal.source === 'microcenter' ? 'View on Micro Center' : 'Reserve / Buy on Best Buy'} →
+                    Reserve / Buy on Best Buy →
                   </a>
                 </div>
               `}
@@ -295,9 +291,13 @@
         <div class="flex flex-col md:flex-row md:items-center justify-between mb-6 gap-4">
           <div>
             <h1 class="text-2xl md:text-3xl font-bold text-blue-400">Tech Deal Finder</h1>
-            <p class="text-gray-400 text-sm mt-1">Open-box deals from multiple sources • ${new Date().toLocaleString()}</p>
+            <p class="text-gray-400 text-sm mt-1">Open-box deals • ${lastLoadedAt ? 'Loaded ' + new Date(lastLoadedAt).toLocaleString() : 'Loading...'}</p>
           </div>
           <div class="flex gap-2 items-center">
+            <a href="https://thrifty.buildwith.dad"
+               class="px-4 py-2 bg-amber-700 hover:bg-amber-600 rounded-lg font-medium transition whitespace-nowrap">
+              🛒 Thrifty
+            </a>
             <div class="flex items-center gap-2 bg-gray-800 rounded-lg px-3 py-2">
               <span class="text-gray-400 text-sm">📍</span>
               <input type="text" 
@@ -309,26 +309,20 @@
                      onchange="savePostalCode(this.value)"
                      onkeypress="if(event.key==='Enter')this.blur()">
             </div>
-            <button onclick="location.reload()" class="px-4 py-2 bg-blue-600 hover:bg-blue-500 rounded-lg font-medium transition">
-              🔄 Refresh
+            <button onclick="loadProducts(true)" class="px-4 py-2 bg-blue-600 hover:bg-blue-500 rounded-lg font-medium transition disabled:opacity-60" ${loadingProducts ? 'disabled' : ''}>
+              ${loadingProducts ? 'Refreshing...' : '🔄 Refresh'}
             </button>
           </div>
         </div>
 
-        <div class="flex gap-1 mb-6 bg-gray-800 rounded-xl p-1">
-          <button onclick="saveTab('all')" class="px-4 py-2 rounded-lg font-medium transition ${activeTab === 'all' ? 'bg-gray-600 text-white' : 'text-gray-400 hover:text-white'}">
-            All Sources
-          </button>
-          <button onclick="saveTab('bestbuy')" class="px-4 py-2 rounded-lg font-medium transition ${activeTab === 'bestbuy' ? 'bg-blue-600 text-white' : 'text-gray-400 hover:text-white'}">
-            Best Buy
-          </button>
-          <button onclick="saveTab('microcenter')" class="px-4 py-2 rounded-lg font-medium transition ${activeTab === 'microcenter' ? 'bg-purple-600 text-white' : 'text-gray-400 hover:text-white'}">
-            Micro Center
-          </button>
-          <button onclick="saveTab('aafes')" class="px-4 py-2 rounded-lg font-medium transition ${activeTab === 'aafes' ? 'bg-green-600 text-white' : 'text-gray-400 hover:text-white'}">
-            AAFES
-          </button>
-        </div>
+        ${sourceErrors.length > 0 ? `
+          <div class="bg-red-900/40 border border-red-700 rounded-xl p-4 mb-6">
+            <div class="font-semibold text-red-200 mb-2">Some sources failed to refresh</div>
+            <div class="space-y-1 text-sm text-red-100">
+              ${sourceErrors.map(e => `<div><span class="font-medium">${SOURCES[e.source]?.name || e.source}:</span> ${e.error}</div>`).join('')}
+            </div>
+          </div>
+        ` : ''}
 
         <div class="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
           <div class="bg-gray-800 rounded-xl p-4">
@@ -510,7 +504,7 @@
         </div>
 
         <div class="mt-6 text-center text-sm text-gray-500">
-          <p>Tech deals from multiple sources • Refresh page to check for new inventory</p>
+          <p><a href="/" class="underline">M-series MacBooks</a> · <a href="https://thrifty.buildwith.dad" class="underline">Thrifty board</a> · Refresh to check for new inventory</p>
           <p class="mt-1 text-xs">${postalCode ? `Searching near ${postalCode}` : 'Enter zip code to find in-store items near you'}</p>
         </div>
       `;
