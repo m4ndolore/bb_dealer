@@ -1,23 +1,26 @@
-name = "bestbuy-store-availability"
-main = "src/index.js"
+# The finder: GUI (public/), API and scheduled refresh in one Worker.
+# Stock checks go to the homelab relay (../relay) through the gauntlet tunnel.
+# Secrets: BESTBUY_API_KEY, RELAY_URL, RELAY_SECRET.
+name = "bestbuy-finder-cloud"
+main = "src/cloud.js"
+compatibility_date = "2026-09-11"
 compatibility_flags = ["nodejs_compat"]
-compatibility_date = "2026-05-30"
 
-[vars]
-CACHE_TTL_SECONDS = "3600"
-BESTBUY_CACHE_TTL_SECONDS = "43200"
-BESTBUY_CACHE_RETENTION_SECONDS = "172800"
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*", "/health"]
 
 [[kv_namespaces]]
 binding = "DEAL_CACHE"
 id = "337df654671b4347aa4ba4b78904bf0b"
 
-[browser]
-binding = "BROWSER"
+[vars]
+DEFAULT_ZIP = "96813"
+SCHEDULED_STORE_LIMIT = "3"
 
-# Refresh the product cache every 12 hours (UTC)
 [triggers]
-crons = ["0 0,12 * * *"]
+crons = ["30 0,12 * * *"]
 
 [observability]
 enabled = true

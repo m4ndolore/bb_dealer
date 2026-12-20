@@ -1,58 +1,33 @@
-import puppeteer from '@cloudflare/puppeteer';
 import core from '../../lib/store-core.js';
 import fulfillment from '../../lib/fulfillment-availability.js';
-const { ENDPOINT, CONDITIONS, UA, headers, payload, parseResponse, validate, retry } = core;
+const { CONDITIONS, validate, retry } = core;
 
+// Best Buy blocks www.bestbuy.com from Cloudflare IPs, so the stock request runs
+// on the homelab relay (relay/server.js). The nearest store comes from
+// api.bestbuy.com, which Cloudflare can reach.
 export async function fetchCloudStores(options, env) {
   validate(options);
-  const base = { ...options, conditionName: CONDITIONS[options.condition], checkedAt: Date.now(), stores: [] };
-  let directError, fulfillmentError;
-  if (env.BESTBUY_API_KEY) {
-    try {
-      const found = await fulfillment.fetchFulfillment(options, env.BESTBUY_API_KEY);
-      return { ...base, ...found, status: found.uncertainStores.length ? 'partial' : found.stores.length ? 'ok' : 'empty', method: 'fulfillment' };
-    } catch (error) { fulfillmentError = error.message; }
+  const base = { ...options, conditionName: CONDITIONS[options.condition], checkedAt: Date.now(),
+    stores: [], uncertainStores: [], method: 'relay' };
+  if (!env.RELAY_URL || !env.RELAY_SECRET) {
+    return { ...base, status: 'error', error: 'Store availability relay is not configured.' };
   }
   try {
-    const found = await retry(async () => {
-      const r = await fetch(ENDPOINT, { method: 'POST', headers: headers(options.sku),
-        body: JSON.stringify(payload(options)), signal: AbortSignal.timeout(10000) });
-      if (!r.ok) throw new Error(`Direct availability HTTP ${r.status}`);
-      return parseResponse(await r.json(), options.sku, options.condition);
-    }, { retries: 1 });
-    return { ...base, ...found, status: found.stores.length ? 'ok' : 'empty', method: 'direct' };
-  } catch (e) { directError = e.message; }
-
-  let browser;
-  try {
-    browser = await puppeteer.launch(env.MYBROWSER);
-    const page = await browser.newPage();
-    await page.setUserAgent(UA);
-    await page.setViewport({ width: 1440, height: 900 });
-    await page.setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' });
-    await page.evaluateOnNewDocument(() => Object.defineProperty(navigator, 'webdriver', { get: () => undefined }));
-    // Listen before navigation; only accept the requested SKU, ZIP and condition.
-    const captured = page.waitForResponse(r => {
-      if (!r.url().includes('/storeAvailability') || !r.ok()) return false;
-      try {
-        const data = JSON.parse(r.request().postData());
-        return data.zipCode === options.zipCode && data.items?.some(i => String(i.sku) === options.sku && String(i.condition) === options.condition);
-      } catch { return false; }
-    }, { timeout: 25000 }).then(r => r.json()).then(d => parseResponse(d, options.sku, options.condition));
-    const requested = (async () => {
-      await page.goto(`https://www.bestbuy.com/site/${options.sku}.p?skuId=${options.sku}#tab=buyingOptions`, { waitUntil: 'domcontentloaded', timeout: 15000 });
-      const data = await page.evaluate(async ({ endpoint, body }) => {
-        const r = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(10000) });
-        if (!r.ok) throw new Error(`Browser availability HTTP ${r.status}`);
-        return r.json();
-      }, { endpoint: ENDPOINT, body: payload(options) });
-      return parseResponse(data, options.sku, options.condition);
-    })();
-    const found = await Promise.any([captured, requested]);
-    return { ...base, ...found, status: found.stores.length ? 'ok' : 'empty', method: 'cloudflare-browser' };
-  } catch (e) {
-    const browserError = e instanceof AggregateError ? e.errors.map(e => e.message.split('\n')[0]).join('; ') : e.message;
-    return { ...base, status: 'error', method: 'cloudflare-browser',
-      error: 'Best Buy store availability could not be verified from Cloudflare.', diagnostics: { fulfillment: fulfillmentError, direct: directError, browser: browserError } };
-  } finally { if (browser) await browser.close(); }
+    const storeId = await retry(() => fulfillment.nearestStore(options.zipCode, env.BESTBUY_API_KEY), { retries: 1 });
+    const url = new URL('/fulfillment', env.RELAY_URL);
+    url.search = new URLSearchParams({ sku: options.sku, zipCode: options.zipCode, condition: options.condition,
+      ...(storeId ? { storeId: String(storeId) } : {}) }).toString();
+    const response = await fetch(url, { headers: { 'x-relay-secret': env.RELAY_SECRET },
+      redirect: 'manual', signal: AbortSignal.timeout(25000) });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(`Relay HTTP ${response.status}${body.error ? `: ${body.error}` : ''}`);
+    if (!Array.isArray(body.stores) || !Array.isArray(body.uncertainStores) || body.shipping?.zipCode !== options.zipCode) {
+      throw new Error('Relay returned an unrecognized response');
+    }
+    const status = body.stores.length ? 'ok' : body.uncertainStores.length ? 'partial' : 'empty';
+    return { ...base, ...body, status, method: 'relay' };
+  } catch (error) {
+    return { ...base, status: 'error', error: 'Store availability could not be verified. Try again shortly.',
+      diagnostics: { relay: error.message } };
+  }
 }

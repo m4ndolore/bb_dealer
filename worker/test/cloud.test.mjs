@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import worker, { products, stores, scheduledRefresh } from '../src/cloud.js';
 function environment() {
   const values = new Map(); const writes=[];
-  return { BESTBUY_API_KEY:'test-only', DEFAULT_ZIP:'96813', SCHEDULED_STORE_LIMIT:'0', MYBROWSER:{}, writes,
+  return { BESTBUY_API_KEY:'test-only', DEFAULT_ZIP:'96813', SCHEDULED_STORE_LIMIT:'0', RELAY_URL:'https://relay.test', RELAY_SECRET:'s'.repeat(32), writes,
     ASSETS:{fetch:async()=>new Response('<html>finder</html>',{headers:{'Content-Type':'text/html'}})},
     DEAL_CACHE:{ get:async key=>values.get(key) || null, put:async(key,value,options)=>{values.set(key,JSON.parse(value));writes.push({key,options});} } };
 }
@@ -32,29 +32,39 @@ test('scheduled quota failures retain stale listings and the exact upstream erro
   assert.equal(status.status,'error');assert.match(status.error,/daily limit/);
   assert.equal(listing.stale,true);assert.match(listing.errors[0].error,/daily limit/);
 });
-test('valid direct pickup results are cached per SKU ZIP and condition',async t=>{
-  const env=environment();delete env.BESTBUY_API_KEY;let requests=0;t.mock.method(globalThis,'fetch',async()=>{requests++;return Response.json({buttonState:[{skuId:'6602752',condition:'0',buttonState:'CHECK_STORES'}],ispu:{locations:[{id:'1',name:'Honolulu'}],items:[{sku:'6602752',locations:[{locationId:'1',availability:{availablePickupQuantity:1}}]}]}})});
+function relayFetch(t, relayBody, calls = []) {
+  t.mock.method(globalThis,'fetch',async(url,init)=>{
+    const u=new URL(url); calls.push({url:u,init});
+    if (u.hostname==='api.bestbuy.com') return Response.json({stores:[{storeId:763,storeType:'Big Box',distance:3}]});
+    return Response.json(relayBody);
+  });
+  return calls;
+}
+const relayBody={stores:[{id:'763',name:'Honolulu',quantity:1}],uncertainStores:[],shipping:{available:false,zipCode:'96813'}};
+test('stock checks go through the relay with the secret and nearest store, and are cached',async t=>{
+  const env=environment();const calls=relayFetch(t,relayBody);
   const options={sku:'6602752',zipCode:'96813',condition:'0'};
-  assert.equal((await stores(options,env)).stores[0].name,'Honolulu');assert.equal((await stores(options,env)).cached,true);assert.equal(requests,1);
+  const first=await stores(options,env);const second=await stores(options,env);
+  assert.equal(first.status,'ok');assert.equal(first.method,'relay');assert.equal(first.stores[0].name,'Honolulu');
+  assert.equal(second.cached,true);assert.equal(calls.length,2);
+  const relay=calls.find(c=>c.url.hostname==='relay.test');
+  assert.equal(relay.url.pathname,'/fulfillment');assert.equal(relay.url.searchParams.get('storeId'),'763');
+  assert.equal(relay.init.headers['x-relay-secret'],env.RELAY_SECRET);assert.equal(relay.init.redirect,'manual');
   assert.equal(env.writes[0].options.expirationTtl,300);
+});
+test('relay errors and mismatched ZIPs are errors, never sold out',async t=>{
+  const env=environment();relayFetch(t,{...relayBody,shipping:{available:false,zipCode:'10001'}});
+  const result=await stores({sku:'6602752',zipCode:'96813',condition:'0'},env);
+  assert.equal(result.status,'error');assert.match(result.diagnostics.relay,/unrecognized/);
+});
+test('missing relay configuration reports an error without calling upstream',async t=>{
+  const env=environment();delete env.RELAY_URL;t.mock.method(globalThis,'fetch',()=>{throw new Error('unexpected fetch')});
+  const result=await stores({sku:'6602752',zipCode:'96813',condition:'0'},env);
+  assert.equal(result.status,'error');assert.match(result.error,/not configured/);
 });
 test('invalid ZIP never launches an upstream request',async t=>{
   const env=environment();t.mock.method(globalThis,'fetch',()=>{throw new Error('unexpected fetch')});
   const result=await worker.fetch(new Request('https://test/api/openbox-stores/6602752?zip=bad'),env);assert.equal(result.status,400);
-});
-test('cloud fulfillment uses edge-compatible redirects and preserves shipping-only availability',async t=>{
-  const env=environment();let requests=0;
-  t.mock.method(globalThis,'fetch',async(url,init)=>{
-    assert.equal(init.redirect,'manual');requests++;
-    if (new URL(url).hostname==='api.bestbuy.com') return Response.json({stores:[{storeId:763,storeType:'Big Box',distance:3}]});
-    return Response.json({data:{fulfillmentOptions:{
-      buttonStates:[{skuId:'6397846',condition:'OPEN_BOX_EXCELLENT',buttonState:'ADD_TO_CART'}],
-      shippingDetails:[{sku:'6397846',destinationZipCode:'96801',shippingAvailability:[{condition:'OPEN_BOX_EXCELLENT',shippingEligible:true}]}],
-      ispuDetails:[{sku:'6397846',store:{storeId:'763',name:'Honolulu'},ispuAvailability:[{condition:'OPEN_BOX_EXCELLENT',quantity:null,instoreInventoryAvailable:false}]}]
-    }}});
-  });
-  const result=await stores({sku:'6397846',zipCode:'96801',condition:'2'},env);
-  assert.equal(result.method,'fulfillment');assert.equal(result.shipping.available,true);assert.equal(result.stores.length,0);assert.equal(requests,2);
 });
 test('cached upstream errors remain HTTP 502, never sold out',async()=>{
   const env=environment();await env.DEAL_CACHE.put('cloud:v3:stores:6602752:96813:0',JSON.stringify({status:'error',error:'unverified',stores:[]}));

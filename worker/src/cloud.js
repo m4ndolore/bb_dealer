@@ -85,7 +85,7 @@ export default {
     if (!['GET', 'HEAD'].includes(request.method)) return Response.json({ error: 'Method not allowed' }, { status: 405 });
     try {
       if (url.pathname === '/health') return Response.json({ ok: true, runtime: 'cloudflare',
-        browserConfigured: Boolean(env.MYBROWSER), scheduled: await env.DEAL_CACHE.get(STATUS_KEY, 'json') });
+        relayConfigured: Boolean(env.RELAY_URL && env.RELAY_SECRET), scheduled: await env.DEAL_CACHE.get(STATUS_KEY, 'json') });
       if (url.pathname === '/api/products' || url.pathname === '/api/macbooks') return Response.json(await products(env));
       if (url.pathname.startsWith('/api/openbox-stores/') || url.pathname === '/api/store-availability') {
         const options = { sku: url.pathname.startsWith('/api/openbox-stores/') ? url.pathname.split('/api/openbox-stores/')[1] : url.searchParams.get('sku'),
